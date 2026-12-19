@@ -3,6 +3,43 @@ use crate::ui::VoiceBridgeApp;
 use eframe::egui;
 use std::sync::atomic::Ordering;
 
+#[cfg(target_os = "windows")]
+fn apply_win32_opacity(title: &str, opacity_0_to_1: f32) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_LAYERED: i32 = 0x0008_0000;
+    const LWA_ALPHA: u32 = 0x0000_0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn GetWindowLongW(h_wnd: isize, n_index: i32) -> i32;
+        fn SetWindowLongW(h_wnd: isize, n_index: i32, dw_new_long: i32) -> i32;
+        fn SetLayeredWindowAttributes(h_wnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+    }
+
+    let wide: Vec<u16> = OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd != 0 {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if (ex & WS_EX_LAYERED) == 0 {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+            }
+            let alpha = (opacity_0_to_1.clamp(0.20, 1.0) * 255.0) as u8;
+            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_win32_opacity(_title: &str, _opacity_0_to_1: f32) {}
+
 fn status_color(s: StageStatus) -> egui::Color32 {
     match s {
         StageStatus::Idle => egui::Color32::from_rgb(234, 179, 8),   // Жёлтый
@@ -48,11 +85,10 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(!locked));
 
-            let _ = opacity;
-            // Зафиксированная прозрачность окна субтитров: 20% непрозрачности (80% прозрачности)
-            let alpha: u8 = 51;
-            let border_alpha: u8 = 30;
-            let bg = egui::Color32::from_rgba_unmultiplied(20, 22, 26, alpha);
+            // Настоящая системная прозрачность окна на уровне Windows (SetLayeredWindowAttributes)
+            apply_win32_opacity("VoiceBridge Subtitles", opacity);
+            let bg = egui::Color32::from_rgb(24, 26, 30);
+            let border_alpha: u8 = 60;
 
             let frame = egui::Frame::none()
                 .fill(bg)

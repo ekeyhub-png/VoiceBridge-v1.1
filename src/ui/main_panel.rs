@@ -17,6 +17,22 @@ const EDGE_VOICES: &[&str] = &[
     "en-US-BrianMultilingualNeural",
 ];
 
+const KOKORO_VOICES: &[(&str, &str)] = &[
+    ("bf_emma", "bf_emma (UK женский, мягкий)"),
+    ("bf_isabella", "bf_isabella (UK женский, спокойный)"),
+    ("bf_alice", "bf_alice (UK женский, чёткий)"),
+    ("bf_lily", "bf_lily (UK женский, лёгкий)"),
+    ("af_bella", "af_bella (US женский, тёплый)"),
+    ("af_heart", "af_heart (US женский, живой)"),
+    ("af_nicole", "af_nicole (US женский, мягкий/низкий)"),
+    ("af_sarah", "af_sarah (US женский, ровный)"),
+    ("af_sky", "af_sky (US женский, светлый)"),
+    ("bm_george", "bm_george (UK мужской)"),
+    ("bm_lewis", "bm_lewis (UK мужской)"),
+    ("am_adam", "am_adam (US мужской)"),
+    ("am_michael", "am_michael (US мужской)"),
+];
+
 pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -151,20 +167,33 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                             }
                         });
 
-                    egui::ComboBox::from_id_salt("voice_select")
-                        .width(ui.available_width())
-                        .selected_text(format!("Голос: {}", cfg.tts.voice))
-                        .show_ui(ui, |ui| {
-                            for &v in EDGE_VOICES {
-                                if ui.selectable_value(&mut cfg.tts.voice, v.to_string(), v).changed() {
-                                    cfg_changed = true;
+                    if cfg.tts.use_local_tts {
+                        egui::ComboBox::from_id_salt("voice_select_kokoro")
+                            .width(ui.available_width())
+                            .selected_text(format!("Голос (Kokoro): {}", cfg.tts.local_tts_voice))
+                            .show_ui(ui, |ui| {
+                                for &(id, label) in KOKORO_VOICES {
+                                    if ui.selectable_value(&mut cfg.tts.local_tts_voice, id.to_string(), label).changed() {
+                                        cfg_changed = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    } else {
+                        egui::ComboBox::from_id_salt("voice_select")
+                            .width(ui.available_width())
+                            .selected_text(format!("Голос: {}", cfg.tts.voice))
+                            .show_ui(ui, |ui| {
+                                for &v in EDGE_VOICES {
+                                    if ui.selectable_value(&mut cfg.tts.voice, v.to_string(), v).changed() {
+                                        cfg_changed = true;
+                                    }
+                                }
+                            });
+                    }
 
                     ui.horizontal(|ui| {
                         ui.label("Pitch:");
-                        if ui.add(egui::Slider::new(&mut cfg.tts.pitch_hz, -25..=25).suffix(" Hz")).changed() {
+                        if ui.add(egui::Slider::new(&mut cfg.tts.pitch_hz, -50..=50).suffix(" Hz")).changed() {
                             cfg_changed = true;
                         }
                         if ui.button("Тест").on_hover_text("Прослушать в наушниках (без VB-Cable)").clicked() {
@@ -188,7 +217,7 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                                 {
                                     Ok((mp3, None)) => {
                                         if let Ok(mut m) = st.status_message.write() {
-                                            *m = format!("Edge TTS OK ({})", voice);
+                                            *m = if cfg_clone.tts.use_local_tts { format!("Kokoro OK ({})", cfg_clone.tts.local_tts_voice) } else { format!("Edge TTS OK ({})", voice) };
                                         }
                                         let _ = std::thread::spawn(move || {
                                             let _ = play_mp3_to_device(mp3, None, st, 1.0);
@@ -217,7 +246,7 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
 
                     ui.horizontal(|ui| {
                         ui.label("Скорость:");
-                        if ui.add(egui::Slider::new(&mut cfg.tts.rate_percent, -35..=25).suffix("%")).changed() {
+                        if ui.add(egui::Slider::new(&mut cfg.tts.rate_percent, -60..=40).suffix("%")).changed() {
                             cfg_changed = true;
                         }
                     });
