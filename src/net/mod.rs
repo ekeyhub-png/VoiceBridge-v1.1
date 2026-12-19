@@ -85,13 +85,13 @@ pub async fn translate_audio_gemini_direct(
     let style_prompt = cfg.build_system_prompt();
 
     let instruction = format!(
-        "{}
+        r#"{}
 
-         Listen to the Russian speech in the attached audio.
-         If there is only silence, breathing, or background noise, return strictly: {{"ru":"","en":""}}
-         Otherwise return ONLY a valid JSON object with two string fields:
-         {{"ru":"exact Russian transcript","en":"natural English translation ready for TTS"}}
-         No markdown fences, no extra text.",
+Listen to the Russian speech in the attached audio.
+If there is only silence, breathing, or background noise, return strictly: {{"ru":"","en":""}}
+Otherwise return ONLY a valid JSON object with two string fields:
+{{"ru":"exact Russian transcript","en":"natural English translation ready for TTS"}}
+No markdown fences, no extra text."#,
         style_prompt
     );
 
