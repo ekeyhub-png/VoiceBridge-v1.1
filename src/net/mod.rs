@@ -512,7 +512,7 @@ async fn connect_ws_with_proxy(
 
     if let Some(proxy_url) = get_active_proxy(cfg) {
         let lower = proxy_url.to_lowercase();
-        if lower.starts_with("http://") || !lower.contains("://") {
+        if lower.starts_with("http://") {
             let host_port = proxy_url
                 .trim_start_matches("http://")
                 .trim_start_matches("https://")
@@ -571,23 +571,21 @@ async fn synthesize_edge_tts_ws(
     let url = format!(
         "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1\
          ?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4\
-         &Sec-MS-GEC={}&Sec-MS-GEC-Version=1-130.0.2849.68&ConnectionId={}",
+         &Sec-MS-GEC={}&Sec-MS-GEC-Version=1-131.0.2903.51&ConnectionId={}",
         sec_ms_gec, conn_id
     );
 
     let mut request = url.into_client_request()?;
     let headers = request.headers_mut();
+    let _ = muid;
     headers.insert(
         "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0".parse()?,
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0".parse()?,
     );
     headers.insert(
         "Origin",
         "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold".parse()?,
     );
-    headers.insert("Cookie", format!("muid={};", muid).parse()?);
-    headers.insert("Pragma", "no-cache".parse()?);
-    headers.insert("Cache-Control", "no-cache".parse()?);
 
     let mut ws = connect_ws_with_proxy(cfg, request).await?;
     let req_id = Uuid::new_v4().simple().to_string();
