@@ -74,9 +74,10 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
 
                     if q_count > 0 {
                         ui.add_space(6.0);
-                        ui.colored_label(
-                            egui::Color32::from_rgb(250, 204, 21),
-                            format!("Очередь: {}", q_count),
+                        ui.label(
+                            egui::RichText::new(format!("Очередь: {}", q_count))
+                                .color(egui::Color32::from_rgb(74, 222, 128))
+                                .strong(),
                         );
                         if ui
                             .button(

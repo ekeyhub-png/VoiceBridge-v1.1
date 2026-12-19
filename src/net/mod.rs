@@ -8,10 +8,61 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+#[cfg(windows)]
+fn get_windows_system_proxy() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let settings = hkcu
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    let enabled: u32 = settings.get_value("ProxyEnable").unwrap_or(0);
+    if enabled != 1 {
+        return None;
+    }
+    let server: String = settings.get_value("ProxyServer").ok()?;
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let addr = if trimmed.contains('=') {
+        trimmed
+            .split(';')
+            .find_map(|part| {
+                let (k, v) = part.split_once('=')?;
+                if k.eq_ignore_ascii_case("https") || k.eq_ignore_ascii_case("http") {
+                    Some(v.trim())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+
+    if addr.contains("://") {
+        Some(addr.to_string())
+    } else {
+        Some(format!("http://{}", addr))
+    }
+}
+
+#[cfg(not(windows))]
+fn get_windows_system_proxy() -> Option<String> {
+    None
+}
+
 pub fn build_http_client(cfg: &AppConfig) -> Result<Client> {
-    let mut builder = Client::builder().timeout(std::time::Duration::from_secs(15));
+    let mut builder = Client::builder().timeout(std::time::Duration::from_secs(20));
     if cfg.use_proxy && !cfg.proxy.trim().is_empty() {
         builder = builder.proxy(reqwest::Proxy::all(cfg.proxy.trim())?);
+    } else if std::env::var("HTTPS_PROXY").is_err() && std::env::var("HTTP_PROXY").is_err() {
+        if let Some(sys_proxy) = get_windows_system_proxy() {
+            builder = builder.proxy(reqwest::Proxy::all(&sys_proxy)?);
+        }
     }
     Ok(builder.build()?)
 }
@@ -69,10 +120,13 @@ async fn transcribe_gemini(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) -> R
                 return Ok(out);
             }
             Ok(resp) => {
-                last_err = anyhow!("Gemini STT ({}): {}", model_id, resp.status());
+                let status = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                let short: String = txt.chars().take(100).collect();
+                last_err = anyhow!("{} ({}): {}", model_id, status, short);
             }
             Err(e) => {
-                last_err = anyhow!("Gemini STT ({}): {}", model_id, e);
+                last_err = anyhow!("{}: {}", model_id, e);
             }
         }
     }
@@ -126,7 +180,7 @@ pub async fn translate_with_router(cfg: &AppConfig, text: &str) -> Result<String
         }
     }
 
-    let mut last_err = anyhow!("Неизвестная ошибка LLM");
+    let mut last_err = anyhow!("Нет активного API-ключа в настройках");
     for idx in indices {
         let model = &cfg.models[idx];
         if model.api_key.trim().is_empty() {
@@ -138,6 +192,29 @@ pub async fn translate_with_router(cfg: &AppConfig, text: &str) -> Result<String
             Err(e) => last_err = e,
         }
     }
+
+    // Авто-фоллбэк на gemini-2.5-flash по тому же ключу Google AI Studio, если Gemma недоступна
+    if cfg.auto_fallback {
+        if let Some(gem) = cfg
+            .models
+            .iter()
+            .find(|m| m.provider == ProviderKind::Gemini && !m.api_key.trim().is_empty())
+        {
+            let fallback = ModelConfig {
+                name: "Gemini 2.5 Flash (Fallback)".to_string(),
+                provider: ProviderKind::Gemini,
+                base_url: gem.base_url.clone(),
+                model_id: "gemini-2.5-flash".to_string(),
+                api_key: gem.api_key.clone(),
+            };
+            if let Ok(out) = call_llm(cfg, &fallback, &system_prompt, text).await {
+                if !out.trim().is_empty() {
+                    return Ok(out.trim().to_string());
+                }
+            }
+        }
+    }
+
     Err(last_err)
 }
 
@@ -156,14 +233,31 @@ async fn call_llm(
                 model.model_id,
                 model.api_key.trim()
             );
-            let body = json!({
-                "system_instruction": { "parts": [{ "text": system_prompt }] },
-                "contents": [{ "role": "user", "parts": [{ "text": user_text }] }],
-                "generationConfig": { "temperature": 0.7 }
-            });
+            // Модели семейства Gemma не поддерживают system_instruction в API — передаём промпт в user-части
+            let is_gemma = model.model_id.to_lowercase().contains("gemma");
+            let body = if is_gemma {
+                json!({
+                    "contents": [{
+                        "role": "user",
+                        "parts": [{
+                            "text": format!("{}\n\nSpeech to translate:\n{}", system_prompt, user_text)
+                        }]
+                    }],
+                    "generationConfig": { "temperature": 0.7 }
+                })
+            } else {
+                json!({
+                    "system_instruction": { "parts": [{ "text": system_prompt }] },
+                    "contents": [{ "role": "user", "parts": [{ "text": user_text }] }],
+                    "generationConfig": { "temperature": 0.7 }
+                })
+            };
             let resp = client.post(url).json(&body).send().await?;
             if !resp.status().is_success() {
-                return Err(anyhow!("Gemini error: {}", resp.status()));
+                let status = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                let short: String = txt.chars().take(100).collect();
+                return Err(anyhow!("{} ({}): {}", model.model_id, status, short));
             }
             let val: serde_json::Value = resp.json().await?;
             let out = val["candidates"][0]["content"]["parts"][0]["text"]

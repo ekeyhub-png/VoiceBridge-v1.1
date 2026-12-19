@@ -108,14 +108,14 @@ fn main() -> eframe::Result<()> {
             let ru_text = match transcribe_audio(&cfg, wav_bytes, "ru").await {
                 Ok(t) if !t.is_empty() => t,
                 Ok(_) => {
-                    state_net.queue_count.fetch_sub(1, Ordering::SeqCst);
+                    state_net.finish_failed_item();
                     continue;
                 }
                 Err(e) => {
                     if let Ok(mut m) = state_net.status_message.write() {
                         *m = format!("STT: {}", e);
                     }
-                    state_net.queue_count.fetch_sub(1, Ordering::SeqCst);
+                    state_net.finish_failed_item();
                     continue;
                 }
             };
@@ -127,7 +127,7 @@ fn main() -> eframe::Result<()> {
                     if let Ok(mut m) = state_net.status_message.write() {
                         *m = format!("LLM: {}", e);
                     }
-                    state_net.queue_count.fetch_sub(1, Ordering::SeqCst);
+                    state_net.finish_failed_item();
                     continue;
                 }
             };
@@ -164,7 +164,7 @@ fn main() -> eframe::Result<()> {
                     if let Ok(mut m) = state_net.status_message.write() {
                         *m = format!("TTS: {}", e);
                     }
-                    state_net.queue_count.fetch_sub(1, Ordering::SeqCst);
+                    state_net.finish_failed_item();
                 }
             }
         }

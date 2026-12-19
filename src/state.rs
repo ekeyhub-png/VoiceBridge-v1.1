@@ -99,6 +99,20 @@ impl SharedState {
         now_active
     }
 
+    pub fn finish_failed_item(&self) {
+        let prev = self.queue_count.load(Ordering::SeqCst);
+        let remaining = if prev > 0 {
+            self.queue_count.fetch_sub(1, Ordering::SeqCst).saturating_sub(1)
+        } else {
+            0
+        };
+        if remaining == 0 {
+            if let Ok(mut r) = self.routing.write() {
+                *r = RoutingState::default();
+            }
+        }
+    }
+
     pub fn push_log(&self, ru: String, en: String) {
         if let Ok(mut logs) = self.logs.write() {
             if logs.len() >= 6 {

@@ -18,13 +18,18 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
             // --- ШАПКА СТАТУСА ---
+            let status = app.state.status_message.read().map(|s| s.clone()).unwrap_or_default();
+            let is_err = status.starts_with("STT:") || status.starts_with("LLM:") || status.starts_with("TTS:");
             ui.horizontal(|ui| {
-                let status = app.state.status_message.read().map(|s| s.clone()).unwrap_or_default();
                 let lat = app.state.last_latency_sec.read().map(|v| *v).unwrap_or(0.0);
-                ui.colored_label(
-                    egui::Color32::from_rgb(74, 222, 128),
-                    format!("● {} • {:.1} с", status, lat),
-                );
+                if is_err {
+                    ui.colored_label(egui::Color32::from_rgb(248, 113, 113), "● Ошибка");
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(74, 222, 128),
+                        format!("● {} • {:.1} с", status, lat),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut enabled = app.state.translate_enabled.load(Ordering::Relaxed);
                     if ui.checkbox(&mut enabled, "Перевод: ВКЛ").changed() {
@@ -32,6 +37,9 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                     }
                 });
             });
+            if is_err {
+                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), &status);
+            }
 
             // Индикатор уровня микрофона + быстрый переключатель «Перехват»
             let pass_on = app.state.passthrough_active.load(Ordering::Relaxed);
