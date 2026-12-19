@@ -149,6 +149,68 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 let _ = cfg.save();
                             }
                         }
+
+                        // Векторная кнопка «урна» (очистка текста окна и висящей ошибки статуса)
+                        let (trash_rect, trash_resp) =
+                            ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::click());
+                        let trash_resp = trash_resp.on_hover_text("Очистить окно субтитров и статус");
+                        if trash_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if trash_resp.clicked() {
+                            if let Ok(mut sub) = state.subtitle_text.write() {
+                                sub.clear();
+                            }
+                            if let Ok(mut st_msg) = state.status_message.write() {
+                                if st_msg.starts_with("STT:")
+                                    || st_msg.starts_with("LLM:")
+                                    || st_msg.starts_with("TTS:")
+                                {
+                                    *st_msg = "Готов".to_string();
+                                }
+                            }
+                        }
+                        let painter = ui.painter();
+                        if trash_resp.hovered() {
+                            painter.rect_filled(
+                                trash_rect.expand(1.0),
+                                3.0,
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 35),
+                            );
+                        }
+                        let stroke = egui::Stroke::new(
+                            1.35_f32,
+                            if trash_resp.hovered() {
+                                egui::Color32::from_rgb(248, 113, 113)
+                            } else {
+                                egui::Color32::from_rgb(220, 224, 230)
+                            },
+                        );
+                        let cx = trash_rect.center().x;
+                        let cy = trash_rect.center().y + 0.5;
+                        // Крышка и ручка урны
+                        painter.line_segment(
+                            [egui::pos2(cx - 5.0, cy - 4.0), egui::pos2(cx + 5.0, cy - 4.0)],
+                            stroke,
+                        );
+                        painter.line_segment(
+                            [egui::pos2(cx - 2.0, cy - 6.0), egui::pos2(cx + 2.0, cy - 6.0)],
+                            stroke,
+                        );
+                        // Корпус ведра и вертикальные рёбра
+                        let bucket = egui::Rect::from_min_max(
+                            egui::pos2(cx - 3.8, cy - 3.0),
+                            egui::pos2(cx + 3.8, cy + 5.5),
+                        );
+                        painter.rect_stroke(bucket, 1.0, stroke);
+                        painter.line_segment(
+                            [egui::pos2(cx - 1.3, cy - 1.5), egui::pos2(cx - 1.3, cy + 4.0)],
+                            stroke,
+                        );
+                        painter.line_segment(
+                            [egui::pos2(cx + 1.3, cy - 1.5), egui::pos2(cx + 1.3, cy + 4.0)],
+                            stroke,
+                        );
                     });
                 });
 
