@@ -1,0 +1,37 @@
+name: Build VoiceBridge (Windows)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Prepare release package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item target/release/voicebridge.exe dist/VoiceBridge.exe
+          Copy-Item config.example.toml dist/config.toml
+          Copy-Item README.md dist/README.md
+
+      - name: Upload VoiceBridge.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceBridge-Windows-x64
+          path: dist/
+          retention-days: 30
