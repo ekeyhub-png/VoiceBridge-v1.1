@@ -256,8 +256,8 @@ pub fn spawn_mic_listener(
                         if voiced_frames >= min_voiced_samples {
                             let current_q = state_cb.queue_count.load(Ordering::SeqCst);
                             if current_q < queue_limit {
-                                if let Ok(wav) = encode_wav_16k(&buffer, sample_rate) {
-                                    let _ = tx_cb.try_send(wav);
+                                if let Ok(ogg) = encode_ogg_vorbis(&buffer, sample_rate) {
+                                    let _ = tx_cb.try_send(ogg);
                                 }
                             }
                         }
