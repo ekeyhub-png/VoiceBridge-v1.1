@@ -67,6 +67,77 @@ pub fn build_http_client(cfg: &AppConfig) -> Result<Client> {
     Ok(builder.build()?)
 }
 
+use std::sync::RwLock;
+
+static CACHED_GEMINI_MODELS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Автоматически запрашивает у Google AI Studio список актуальных моделей для этого ключа,
+/// чтобы не зависеть от устаревших названий (404 Not Found).
+async fn discover_gemini_flash_models(client: &Client, api_key: &str) -> Vec<String> {
+    if let Ok(guard) = CACHED_GEMINI_MODELS.read() {
+        if !guard.is_empty() {
+            return guard.clone();
+        }
+    }
+
+    let mut found: Vec<String> = Vec::new();
+    let list_url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models?key={}",
+        api_key
+    );
+
+    if let Ok(resp) = client.get(&list_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(models) = val["models"].as_array() {
+                    for m in models {
+                        let supports_gen = m["supportedGenerationMethods"]
+                            .as_array()
+                            .map(|arr| arr.iter().any(|v| v.as_str() == Some("generateContent")))
+                            .unwrap_or(false);
+                        if !supports_gen {
+                            continue;
+                        }
+                        let raw_name = m["name"].as_str().unwrap_or("");
+                        let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+                        let low = id.to_lowercase();
+                        // Берём мультимодальные Gemini Flash модели (без image/tts/embedding/vision-only)
+                        if low.starts_with("gemini-")
+                            && low.contains("flash")
+                            && !low.contains("image")
+                            && !low.contains("tts")
+                            && !low.contains("embedding")
+                            && !low.contains("2.0")
+                        {
+                            found.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Сортируем: сначала gemini-flash-latest, затем более новые версии по убыванию (например 3.x -> 2.5)
+    found.sort_by(|a, b| {
+        let a_latest = a == "gemini-flash-latest";
+        let b_latest = b == "gemini-flash-latest";
+        b_latest.cmp(&a_latest).then_with(|| b.cmp(a))
+    });
+    found.dedup();
+
+    if found.is_empty() {
+        found = vec![
+            "gemini-flash-latest".to_string(),
+            "gemini-3-flash-preview".to_string(),
+            "gemini-2.5-flash".to_string(),
+        ];
+    } else if let Ok(mut guard) = CACHED_GEMINI_MODELS.write() {
+        *guard = found.clone();
+    }
+
+    found
+}
+
 /// 1. Прямой перевод аудио (RU audio -> (RU text, EN text)) за ОДИН запрос к Google AI Studio.
 /// Экономит лимиты API в 2-3 раза и ускоряет ответ.
 pub async fn translate_audio_gemini_direct(
@@ -109,8 +180,9 @@ No markdown fences, no extra text."#,
         }
     });
 
+    let candidates = discover_gemini_flash_models(&client, &api_key).await;
     let mut errs = Vec::new();
-    for model_id in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+    for model_id in candidates.iter().take(4) {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
             model_id, api_key
