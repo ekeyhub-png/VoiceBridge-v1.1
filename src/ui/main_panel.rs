@@ -1,0 +1,279 @@
+use crate::audio::{list_audio_devices, play_mp3_to_device};
+use crate::net::synthesize_edge_tts;
+use crate::ui::{SettingsTab, VoiceBridgeApp};
+use eframe::egui;
+use std::sync::atomic::Ordering;
+
+const EDGE_VOICES: &[&str] = &[
+    "en-US-AvaNeural",
+    "en-US-AriaNeural",
+    "en-US-JennyNeural",
+    "en-US-EmmaNeural",
+    "en-GB-SoniaNeural",
+    "en-US-AndrewNeural",
+    "en-US-BrianNeural",
+];
+
+pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
+    egui::CentralPanel::default().show(ctx, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // --- ШАПКА СТАТУСА ---
+            ui.horizontal(|ui| {
+                let status = app.state.status_message.read().map(|s| s.clone()).unwrap_or_default();
+                let lat = app.state.last_latency_sec.read().map(|v| *v).unwrap_or(0.0);
+                ui.colored_label(
+                    egui::Color32::from_rgb(74, 222, 128),
+                    format!("● {} • {:.1} с", status, lat),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut enabled = app.state.translate_enabled.load(Ordering::Relaxed);
+                    if ui.checkbox(&mut enabled, "Перевод: ВКЛ").changed() {
+                        app.state.translate_enabled.store(enabled, Ordering::Relaxed);
+                    }
+                });
+            });
+
+            // Индикатор уровня микрофона + быстрый переключатель «Перехват»
+            let pass_on = app.state.passthrough_active.load(Ordering::Relaxed);
+            let lvl = app.state.mic_level.read().map(|v| *v).unwrap_or(0.0);
+            let bar_color = if pass_on {
+                egui::Color32::from_rgb(239, 68, 68)
+            } else {
+                egui::Color32::from_rgb(52, 211, 153)
+            };
+            ui.add(egui::ProgressBar::new(lvl).desired_height(6.0).fill(bar_color));
+            ui.add_space(4.0);
+            let pass_btn = if pass_on {
+                egui::Button::new(
+                    egui::RichText::new("🎙 Перехват активен (живой голос в эфире)")
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                )
+                .fill(egui::Color32::from_rgb(220, 38, 38))
+            } else {
+                egui::Button::new("🎙 Перехват (живой микрофон без перевода)")
+            };
+            if ui.add_sized([ui.available_width(), 26.0], pass_btn).clicked() {
+                app.state.toggle_passthrough();
+            }
+            ui.add_space(8.0);
+
+            let mut cfg_changed = false;
+            if let Ok(mut cfg) = app.state.config.write() {
+                // --- МОДЕЛЬ И СЕТЬ ---
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new("МОДЕЛЬ И СЕТЬ").small().strong().color(egui::Color32::GRAY));
+                    let current_name = cfg
+                        .models
+                        .get(cfg.active_model_index)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| "Нет моделей".to_string());
+
+                    egui::ComboBox::from_id_salt("model_select")
+                        .width(ui.available_width())
+                        .selected_text(current_name)
+                        .show_ui(ui, |ui| {
+                            for (i, m) in cfg.models.iter().enumerate() {
+                                if ui.selectable_value(&mut cfg.active_model_index, i, &m.name).changed() {
+                                    cfg_changed = true;
+                                }
+                            }
+                        });
+
+                    if ui.checkbox(&mut cfg.auto_fallback, "Авто-фоллбэк при ошибке").changed() {
+                        cfg_changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut cfg.use_proxy, "Прокси").changed() {
+                            cfg_changed = true;
+                        }
+                        if cfg.use_proxy {
+                            ui.colored_label(egui::Color32::from_rgb(74, 222, 128), "● Вкл");
+                        } else {
+                            ui.colored_label(egui::Color32::GRAY, "● Выкл");
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // --- ЗВУК И ГОЛОС ---
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new("ЗВУК И ГОЛОС").small().strong().color(egui::Color32::GRAY));
+
+                    let inputs = app.state.input_devices.read().map(|d| d.clone()).unwrap_or_default();
+                    let outputs = app.state.output_devices.read().map(|d| d.clone()).unwrap_or_default();
+
+                    ui.horizontal(|ui| {
+                        let mic_label = if cfg.audio.input_device.is_empty() {
+                            "Микрофон по умолчанию".to_string()
+                        } else {
+                            cfg.audio.input_device.clone()
+                        };
+                        egui::ComboBox::from_id_salt("mic_select")
+                            .width(ui.available_width() - 34.0)
+                            .selected_text(mic_label)
+                            .show_ui(ui, |ui| {
+                                for dev in &inputs {
+                                    if ui.selectable_value(&mut cfg.audio.input_device, dev.clone(), dev).changed() {
+                                        cfg_changed = true;
+                                    }
+                                }
+                            });
+                        if ui.button("↻").on_hover_text("Обновить список устройств").clicked() {
+                            let (ins, outs) = list_audio_devices();
+                            if let Ok(mut d) = app.state.input_devices.write() { *d = ins; }
+                            if let Ok(mut d) = app.state.output_devices.write() { *d = outs; }
+                        }
+                    });
+
+                    egui::ComboBox::from_id_salt("out_select")
+                        .width(ui.available_width())
+                        .selected_text(format!("Выход: {}", cfg.audio.output_device))
+                        .show_ui(ui, |ui| {
+                            for dev in &outputs {
+                                if ui.selectable_value(&mut cfg.audio.output_device, dev.clone(), dev).changed() {
+                                    cfg_changed = true;
+                                }
+                            }
+                        });
+
+                    egui::ComboBox::from_id_salt("voice_select")
+                        .width(ui.available_width())
+                        .selected_text(format!("Голос: {}", cfg.tts.voice))
+                        .show_ui(ui, |ui| {
+                            for &v in EDGE_VOICES {
+                                if ui.selectable_value(&mut cfg.tts.voice, v.to_string(), v).changed() {
+                                    cfg_changed = true;
+                                }
+                            }
+                        });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Pitch:");
+                        if ui.add(egui::Slider::new(&mut cfg.tts.pitch_hz, -25..=25).suffix(" Hz")).changed() {
+                            cfg_changed = true;
+                        }
+                        if ui.button("Тест").on_hover_text("Прослушать в наушниках (без VB-Cable)").clicked() {
+                            let voice = cfg.tts.voice.clone();
+                            let pitch = cfg.tts.pitch_hz;
+                            let rate = cfg.tts.rate_percent;
+                            let st = app.state.clone();
+                            app.rt.spawn(async move {
+                                if let Ok(mp3) = synthesize_edge_tts(
+                                    "Hey! Just checking how my voice sounds right now.",
+                                    &voice,
+                                    pitch,
+                                    rate,
+                                )
+                                .await
+                                {
+                                    let _ = std::thread::spawn(move || {
+                                        let _ = play_mp3_to_device(mp3, None, st);
+                                    });
+                                }
+                            });
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Скорость:");
+                        if ui.add(egui::Slider::new(&mut cfg.tts.rate_percent, -25..=25).suffix("%")).changed() {
+                            cfg_changed = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(cfg.audio.vad_mode, "Авто (VAD)").clicked() {
+                            cfg.audio.vad_mode = true;
+                            cfg_changed = true;
+                        }
+                        if ui.selectable_label(!cfg.audio.vad_mode, "Push-to-Talk").clicked() {
+                            cfg.audio.vad_mode = false;
+                            cfg_changed = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // --- ПРЕСЕТЫ ---
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new("ПРЕСЕТЫ ПРОМПТОВ").small().strong().color(egui::Color32::GRAY));
+                    if cfg.presets.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Базовый перевод").weak());
+                            if ui.small_button("Добавить...").clicked() {
+                                app.show_settings = true;
+                                app.settings_tab = SettingsTab::Presets;
+                            }
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.selectable_label(cfg.active_preset_index == -1, "Базовый").clicked() {
+                                cfg.active_preset_index = -1;
+                                cfg_changed = true;
+                            }
+                            for (i, p) in cfg.presets.iter().enumerate() {
+                                if ui.selectable_label(cfg.active_preset_index == i as i32, &p.name).clicked() {
+                                    cfg.active_preset_index = i as i32;
+                                    cfg_changed = true;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // --- СОБЕСЕДНИК (СУБТИТРЫ) ---
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new("СОБЕСЕДНИК").small().strong().color(egui::Color32::GRAY));
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut cfg.subtitles.enabled, "Субтитры (EN → RU)").changed() {
+                            cfg_changed = true;
+                        }
+                        let lock_txt = if cfg.subtitles.locked { "Разблокировать окно" } else { "Закрепить окно" };
+                        if ui.button(lock_txt).clicked() {
+                            cfg.subtitles.locked = !cfg.subtitles.locked;
+                            cfg_changed = true;
+                        }
+                    });
+                });
+
+                if cfg_changed {
+                    let _ = cfg.save();
+                }
+            }
+
+            ui.add_space(6.0);
+
+            // --- ПОСЛЕДНИЕ ФРАЗЫ ---
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("ПОСЛЕДНИЕ ФРАЗЫ").small().strong().color(egui::Color32::GRAY));
+                if let Ok(logs) = app.state.logs.read() {
+                    if logs.is_empty() {
+                        ui.label(egui::RichText::new("Пока пусто...").weak().italics());
+                    } else {
+                        for entry in logs.iter().rev().take(3) {
+                            ui.label(format!("RU: {} → EN: {}", entry.ru, entry.en));
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // --- НИЖНЯЯ ПАНЕЛЬ ---
+            ui.horizontal(|ui| {
+                if ui.button("⚙ Настройки").clicked() {
+                    app.show_settings = true;
+                }
+                if ui.button("? Помощь").clicked() {
+                    app.show_settings = true;
+                    app.settings_tab = SettingsTab::Help;
+                }
+            });
+        });
+    });
+}

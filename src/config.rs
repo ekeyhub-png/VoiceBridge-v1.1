@@ -1,0 +1,209 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+
+pub const CONFIG_PATH: &str = "config.toml";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Gemini,
+    OpenaiCompat,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerGender {
+    Auto,
+    Male,
+    Female,
+}
+
+impl Default for SpeakerGender {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelConfig {
+    pub name: String,
+    pub provider: ProviderKind,
+    pub base_url: String,
+    pub model_id: String,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptPreset {
+    pub name: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioConfig {
+    pub input_device: String,
+    pub output_device: String,
+    pub vad_mode: bool,
+    pub vad_pause_ms: u32,
+    pub vad_threshold: f32,
+    pub queue_limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtsConfig {
+    pub voice: String,
+    pub pitch_hz: i32,
+    pub rate_percent: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleConfig {
+    pub enabled: bool,
+    pub locked: bool,
+    pub font_size: f32,
+    pub bg_opacity: f32,
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+}
+
+fn default_passthrough_hotkey() -> String {
+    "F7".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeysConfig {
+    pub toggle_translate: String,
+    pub push_to_talk: String,
+    pub reset_queue: String,
+    pub toggle_subtitles: String,
+    #[serde(default = "default_passthrough_hotkey")]
+    pub passthrough: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub proxy: String,
+    pub use_proxy: bool,
+    pub auto_fallback: bool,
+    pub active_model_index: usize,
+    pub active_preset_index: i32,
+    #[serde(default)]
+    pub speaker_gender: SpeakerGender,
+    pub groq_api_key: String,
+    pub audio: AudioConfig,
+    pub tts: TtsConfig,
+    pub subtitles: SubtitleConfig,
+    pub hotkeys: HotkeysConfig,
+    #[serde(default)]
+    pub models: Vec<ModelConfig>,
+    #[serde(default)]
+    pub presets: Vec<PromptPreset>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            proxy: "socks5://127.0.0.1:1080".to_string(),
+            use_proxy: false,
+            auto_fallback: true,
+            active_model_index: 0,
+            active_preset_index: -1,
+            speaker_gender: SpeakerGender::Auto,
+            groq_api_key: String::new(),
+            audio: AudioConfig {
+                input_device: String::new(),
+                output_device: "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+                vad_mode: true,
+                vad_pause_ms: 350,
+                vad_threshold: 0.02,
+                queue_limit: 3,
+            },
+            tts: TtsConfig {
+                voice: "en-US-AvaNeural".to_string(),
+                pitch_hz: -10,
+                rate_percent: -5,
+            },
+            subtitles: SubtitleConfig {
+                enabled: true,
+                locked: false,
+                font_size: 24.0,
+                bg_opacity: 0.45,
+                pos: [420.0, 780.0],
+                size: [680.0, 140.0],
+            },
+            hotkeys: HotkeysConfig {
+                toggle_translate: "F8".to_string(),
+                push_to_talk: "Alt".to_string(),
+                reset_queue: "F9".to_string(),
+                toggle_subtitles: "F10".to_string(),
+                passthrough: "F7".to_string(),
+            },
+            models: vec![
+                ModelConfig {
+                    name: "Gemma 4 31B (AI Studio)".to_string(),
+                    provider: ProviderKind::Gemini,
+                    base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+                    model_id: "gemma-4-31b-it".to_string(),
+                    api_key: String::new(),
+                },
+                ModelConfig {
+                    name: "Groq Llama 3.3 70B".to_string(),
+                    provider: ProviderKind::OpenaiCompat,
+                    base_url: "https://api.groq.com/openai/v1".to_string(),
+                    model_id: "llama-3.3-70b-versatile".to_string(),
+                    api_key: String::new(),
+                },
+            ],
+            presets: vec![],
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        if Path::new(CONFIG_PATH).exists() {
+            if let Ok(text) = fs::read_to_string(CONFIG_PATH) {
+                if let Ok(cfg) = toml::from_str::<AppConfig>(&text) {
+                    return cfg;
+                }
+            }
+        }
+        let cfg = Self::default();
+        let _ = cfg.save();
+        cfg
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let text = toml::to_string_pretty(self)?;
+        fs::write(CONFIG_PATH, text)?;
+        Ok(())
+    }
+
+    pub fn build_system_prompt(&self) -> String {
+        let base = if self.active_preset_index >= 0 {
+            self.presets
+                .get(self.active_preset_index as usize)
+                .map(|p| p.prompt.clone())
+                .unwrap_or_else(Self::default_base_prompt)
+        } else {
+            Self::default_base_prompt()
+        };
+
+        let gender_suffix = match self.speaker_gender {
+            SpeakerGender::Auto => "",
+            SpeakerGender::Male => "\nAlways translate and phrase the speech strictly from a male persona/perspective.",
+            SpeakerGender::Female => "\nAlways translate and phrase the speech strictly from a female persona/perspective.",
+        };
+
+        format!("{}{}", base.trim(), gender_suffix)
+    }
+
+    pub fn default_base_prompt() -> String {
+        "You are a real-time spoken Russian-to-English translator for live voice chat.\n\
+         Translate the user's speech into natural, casual, everyday spoken English.\n\
+         Keep the exact tone, emotion, and slang without censoring.\n\
+         Output ONLY the translated English text ready for TTS. No quotes, no notes."
+            .to_string()
+    }
+}

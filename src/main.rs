@@ -1,0 +1,188 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod config;
+mod net;
+mod state;
+mod ui;
+
+use crate::audio::{list_audio_devices, play_mp3_to_device, spawn_mic_listener, spawn_passthrough_output};
+use crate::config::AppConfig;
+use crate::net::{synthesize_edge_tts, transcribe_groq, translate_with_router};
+use crate::state::{RoutingState, SharedState, StageStatus};
+use crate::ui::VoiceBridgeApp;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+fn main() -> eframe::Result<()> {
+    tracing_subscriber::fmt::init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to create Tokio runtime");
+
+    let cfg = AppConfig::load();
+    let state = SharedState::new(cfg);
+
+    // Первичное сканирование аудиоустройств
+    let (ins, outs) = list_audio_devices();
+    if let Ok(mut d) = state.input_devices.write() {
+        *d = ins;
+    }
+    if let Ok(mut d) = state.output_devices.write() {
+        *d = outs;
+    }
+
+    // Канал захвата фраз с микрофона -> конвейер обработки -> строгая FIFO очередь вывода
+    let (phrase_tx, mut phrase_rx) = mpsc::channel::<Vec<u8>>(8);
+    let (play_tx, mut play_rx) = mpsc::channel::<Vec<u8>>(8);
+
+    let (pass_tx, pass_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<f32>)>(16);
+    spawn_passthrough_output(state.clone(), pass_rx);
+    spawn_mic_listener(state.clone(), phrase_tx, pass_tx);
+
+    // Воркер воспроизведения (строгая FIFO-очередь в VB-Cable)
+    let state_play = state.clone();
+    rt.spawn(async move {
+        while let Some(mp3_bytes) = play_rx.recv().await {
+            if state_play.reset_signal.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Ok(mut r) = state_play.routing.write() {
+                r.send = StageStatus::Active;
+            }
+            let out_dev = state_play
+                .config
+                .read()
+                .map(|c| c.audio.output_device.clone())
+                .unwrap_or_default();
+            let st_clone = state_play.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = play_mp3_to_device(mp3_bytes, Some(&out_dev), st_clone);
+            })
+            .await;
+
+            if let Ok(mut r) = state_play.routing.write() {
+                r.send = StageStatus::Done;
+            }
+            let prev = state_play.queue_count.load(Ordering::SeqCst);
+            if prev > 0 {
+                state_play.queue_count.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            // Через 1.5 сек возвращаем статусы в жёлтый (если очередь пуста)
+            let st_idle = state_play.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                if st_idle.queue_count.load(Ordering::SeqCst) == 0 {
+                    if let Ok(mut r) = st_idle.routing.write() {
+                        *r = RoutingState::default();
+                    }
+                }
+            });
+        }
+    });
+
+    // Воркер сетевого конвейера (STT -> LLM -> Edge TTS)
+    let state_net = state.clone();
+    rt.spawn(async move {
+        while let Some(wav_bytes) = phrase_rx.recv().await {
+            state_net.reset_signal.store(false, Ordering::SeqCst);
+            state_net.queue_count.fetch_add(1, Ordering::SeqCst);
+            let started = Instant::now();
+
+            let cfg = match state_net.config.read() {
+                Ok(c) => c.clone(),
+                Err(_) => continue,
+            };
+
+            if let Ok(mut r) = state_net.routing.write() {
+                r.translate = StageStatus::Active;
+                r.tts = StageStatus::Idle;
+                r.send = StageStatus::Idle;
+            }
+
+            // 1. STT
+            let ru_text = match transcribe_groq(&cfg, wav_bytes, "ru").await {
+                Ok(t) if !t.is_empty() => t,
+                Ok(_) => {
+                    state_net.queue_count.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                Err(e) => {
+                    if let Ok(mut m) = state_net.status_message.write() {
+                        *m = format!("STT: {}", e);
+                    }
+                    state_net.queue_count.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+            };
+
+            // 2. LLM
+            let en_text = match translate_with_router(&cfg, &ru_text).await {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Ok(mut m) = state_net.status_message.write() {
+                        *m = format!("LLM: {}", e);
+                    }
+                    state_net.queue_count.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+            };
+
+            state_net.push_log(ru_text, en_text.clone());
+
+            if let Ok(mut r) = state_net.routing.write() {
+                r.translate = StageStatus::Done;
+                r.tts = StageStatus::Active;
+            }
+
+            // 3. Edge TTS
+            match synthesize_edge_tts(
+                &en_text,
+                &cfg.tts.voice,
+                cfg.tts.pitch_hz,
+                cfg.tts.rate_percent,
+            )
+            .await
+            {
+                Ok(mp3) => {
+                    if let Ok(mut r) = state_net.routing.write() {
+                        r.tts = StageStatus::Done;
+                    }
+                    if let Ok(mut lat) = state_net.last_latency_sec.write() {
+                        *lat = started.elapsed().as_secs_f32();
+                    }
+                    if let Ok(mut m) = state_net.status_message.write() {
+                        *m = "Готов".to_string();
+                    }
+                    let _ = play_tx.send(mp3).await;
+                }
+                Err(e) => {
+                    if let Ok(mut m) = state_net.status_message.write() {
+                        *m = format!("TTS: {}", e);
+                    }
+                    state_net.queue_count.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("VoiceBridge v1.0")
+            .with_inner_size([380.0, 620.0])
+            .with_min_inner_size([340.0, 500.0]),
+        ..Default::default()
+    };
+
+    let rt_handle = rt.handle().clone();
+    eframe::run_native(
+        "VoiceBridge v1.0",
+        options,
+        Box::new(move |cc| Ok(Box::new(VoiceBridgeApp::new(cc, state, rt_handle)))),
+    )
+}

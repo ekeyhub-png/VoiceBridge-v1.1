@@ -1,0 +1,58 @@
+# VoiceBridge v1.0 Configuration
+
+proxy = "socks5://127.0.0.1:1080"
+use_proxy = false
+auto_fallback = true
+active_model_index = 0
+active_preset_index = -1 # -1 = базовый перевод без пресета
+speaker_gender = "auto"  # "auto" | "male" | "female"
+groq_api_key = ""
+
+[audio]
+input_device = ""
+output_device = "CABLE Input (VB-Audio Virtual Cable)"
+vad_mode = true          # true = Авто (VAD), false = Push-to-Talk
+vad_pause_ms = 350
+vad_threshold = 0.02
+queue_limit = 3          # 1..8
+
+[tts]
+voice = "en-US-AvaNeural"
+pitch_hz = -10
+rate_percent = -5
+
+[subtitles]
+enabled = true
+locked = false
+font_size = 24.0
+bg_opacity = 0.45
+pos = [420.0, 780.0]
+size = [680.0, 140.0]
+
+[hotkeys]
+toggle_translate = "F8"
+push_to_talk = "Alt"
+reset_queue = "F9"
+toggle_subtitles = "F10"
+passthrough = "F7"
+
+[[models]]
+name = "Gemma 4 31B (AI Studio)"
+provider = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model_id = "gemma-4-31b-it"
+api_key = ""
+
+[[models]]
+name = "Groq Llama 3.3 70B"
+provider = "openai_compat"
+base_url = "https://api.groq.com/openai/v1"
+model_id = "llama-3.3-70b-versatile"
+api_key = ""
+
+[[models]]
+name = "DeepSeek Chat"
+provider = "openai_compat"
+base_url = "https://api.deepseek.com/v1"
+model_id = "deepseek-chat"
+api_key = ""
