@@ -536,6 +536,7 @@ pub async fn synthesize_edge_tts_with_diag(
             cfg.tts.local_tts_url.trim(),
             text,
             local_voice,
+            pitch_hz,
             rate_percent,
         )
         .await
