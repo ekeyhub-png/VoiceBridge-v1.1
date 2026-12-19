@@ -240,7 +240,7 @@ pub fn spawn_mic_listener(
 
                 let pause_samples = (sample_rate as usize * pause_ms as usize) / 1000;
                 // Минимум 220 мс реального голоса выше порога — отсекает одиночные клики клавиатуры и мыши
-                let min_voiced_samples = (sample_rate as usize * 100) / 1000;
+                let min_voiced_samples = (sample_rate as usize * 250) / 1000;
 
                 if rms >= threshold {
                     speaking = true;
