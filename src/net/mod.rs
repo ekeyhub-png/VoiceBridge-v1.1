@@ -492,6 +492,7 @@ async fn synthesize_local_openai_tts(
     text: &str,
     voice: &str,
     rate_percent: i32,
+    pitch_hz: i32,
 ) -> Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -503,7 +504,8 @@ async fn synthesize_local_openai_tts(
         "input": text,
         "voice": voice,
         "response_format": "mp3",
-        "speed": speed
+        "speed": speed,
+        "pitch_hz": pitch_hz
     });
     let resp = client.post(url).json(&body).send().await?;
     if !resp.status().is_success() {
