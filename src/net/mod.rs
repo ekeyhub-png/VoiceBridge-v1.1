@@ -180,7 +180,7 @@ No markdown fences, no extra text."#,
             "role": "user",
             "parts": [
                 { "text": instruction },
-                { "inline_data": { "mime_type": "audio/wav", "data": b64 } }
+                { "inline_data": { "mime_type": "audio/ogg", "data": b64 } }
             ]
         }],
         "generationConfig": {
@@ -260,7 +260,7 @@ async fn transcribe_gemini(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) -> R
             "role": "user",
             "parts": [
                 { "text": prompt },
-                { "inline_data": { "mime_type": "audio/wav", "data": b64 } }
+                { "inline_data": { "mime_type": "audio/ogg", "data": b64 } }
             ]
         }],
         "generationConfig": { "temperature": 0.0 }
@@ -304,7 +304,7 @@ pub async fn transcribe_groq(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) ->
     let client = build_http_client(cfg)?;
     let part = reqwest::multipart::Part::bytes(wav_bytes)
         .file_name("audio.wav")
-        .mime_str("audio/wav")?;
+        .mime_str("audio/ogg")?;
 
     let form = reqwest::multipart::Form::new()
         .text("model", "whisper-large-v3-turbo")
