@@ -487,7 +487,36 @@ pub async fn synthesize_edge_tts(
     Ok(mp3)
 }
 
-/// Возвращает (mp3_bytes, Option<причина_сбоя_Edge_если_сработал_фоллбэк>)
+async fn synthesize_local_openai_tts(
+    url: &str,
+    text: &str,
+    voice: &str,
+    rate_percent: i32,
+) -> Result<Vec<u8>> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()?;
+    let speed = (1.0 + (rate_percent as f32 / 100.0)).clamp(0.5, 2.0);
+    let body = serde_json::json!({
+        "model": "kokoro",
+        "input": text,
+        "voice": voice,
+        "response_format": "mp3",
+        "speed": speed
+    });
+    let resp = client.post(url).json(&body).send().await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Local TTS HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().await?.to_vec();
+    if bytes.is_empty() {
+        return Err(anyhow!("Local TTS вернул пустой ответ"));
+    }
+    Ok(bytes)
+}
+
+/// Возвращает (mp3_bytes, Option<причина_сбоя_если_сработал_фоллбэк>)
 pub async fn synthesize_edge_tts_with_diag(
     cfg: &AppConfig,
     text: &str,
@@ -495,6 +524,31 @@ pub async fn synthesize_edge_tts_with_diag(
     pitch_hz: i32,
     rate_percent: i32,
 ) -> Result<(Vec<u8>, Option<String>)> {
+    if cfg.tts.use_local_tts && !cfg.tts.local_tts_url.trim().is_empty() {
+        let local_voice = if cfg.tts.local_tts_voice.trim().is_empty() {
+            "bf_emma"
+        } else {
+            cfg.tts.local_tts_voice.trim()
+        };
+        match synthesize_local_openai_tts(
+            cfg.tts.local_tts_url.trim(),
+            text,
+            local_voice,
+            rate_percent,
+        )
+        .await
+        {
+            Ok(mp3) => return Ok((mp3, None)),
+            Err(local_err) => {
+                // Фоллбэк на Google TTS, если локальный сервер не запущен
+                match synthesize_google_tts(cfg, text).await {
+                    Ok(mp3) => return Ok((mp3, Some(format!("Local: {}", local_err)))),
+                    Err(g_err) => return Err(anyhow!("Local: {} | Fallback: {}", local_err, g_err)),
+                }
+            }
+        }
+    }
+
     let ws_res = tokio::time::timeout(
         std::time::Duration::from_secs(7),
         synthesize_edge_tts_ws(cfg, text, voice, pitch_hz, rate_percent),

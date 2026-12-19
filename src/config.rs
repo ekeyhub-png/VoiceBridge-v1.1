@@ -50,11 +50,25 @@ pub struct AudioConfig {
     pub queue_limit: usize,
 }
 
+fn default_local_tts_url() -> String {
+    "http://127.0.0.1:8880/v1/audio/speech".to_string()
+}
+
+fn default_local_tts_voice() -> String {
+    "bf_emma".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtsConfig {
     pub voice: String,
     pub pitch_hz: i32,
     pub rate_percent: i32,
+    #[serde(default)]
+    pub use_local_tts: bool,
+    #[serde(default = "default_local_tts_url")]
+    pub local_tts_url: String,
+    #[serde(default = "default_local_tts_voice")]
+    pub local_tts_voice: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +137,9 @@ impl Default for AppConfig {
                 voice: "en-GB-SoniaNeural".to_string(),
                 pitch_hz: -8,
                 rate_percent: -15,
+                use_local_tts: false,
+                local_tts_url: default_local_tts_url(),
+                local_tts_voice: default_local_tts_voice(),
             },
             subtitles: SubtitleConfig {
                 enabled: true,

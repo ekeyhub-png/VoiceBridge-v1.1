@@ -45,6 +45,23 @@ fn render_models_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
             });
         }
 
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Локальный TTS (Kokoro-82M / OpenAI-совместимый):").strong());
+        ui.checkbox(&mut cfg.tts.use_local_tts, "Использовать локальный TTS вместо облачного");
+        ui.horizontal(|ui| {
+            ui.label("URL:");
+            ui.add(egui::TextEdit::singleline(&mut cfg.tts.local_tts_url).desired_width(f32::INFINITY));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Голос:");
+            ui.add(
+                egui::TextEdit::singleline(&mut cfg.tts.local_tts_voice)
+                    .hint_text("bf_emma, bf_isabella, af_bella...")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+
         ui.add_space(8.0);
         if ui.button("💾 Сохранить настройки").clicked() {
             let _ = cfg.save();

@@ -48,10 +48,11 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(!locked));
 
-            let clamped = opacity.clamp(0.0, 0.9);
-            let alpha = (clamped * 255.0) as u8;
-            let border_alpha = if clamped < 0.05 { 0 } else { (clamped * 90.0).min(45.0) as u8 };
-            let bg = egui::Color32::from_rgba_unmultiplied(24, 26, 30, alpha);
+            let _ = opacity;
+            // Зафиксированная прозрачность окна субтитров: 20% непрозрачности (80% прозрачности)
+            let alpha: u8 = 51;
+            let border_alpha: u8 = 30;
+            let bg = egui::Color32::from_rgba_unmultiplied(20, 22, 26, alpha);
 
             let frame = egui::Frame::none()
                 .fill(bg)

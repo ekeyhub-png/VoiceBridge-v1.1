@@ -205,7 +205,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VoiceBridge v1.0")
+            .with_title("VoiceBridge v1.22")
+            .with_transparent(true)
             .with_inner_size([380.0, 620.0])
             .with_min_inner_size([340.0, 500.0]),
         ..Default::default()
