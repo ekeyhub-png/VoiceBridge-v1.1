@@ -34,6 +34,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
         .with_always_on_top()
         .with_resizable(!locked)
         .with_mouse_passthrough(locked)
+        .with_min_inner_size([360.0, 90.0])
         .with_position(pos)
         .with_inner_size(size);
 
@@ -43,14 +44,21 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
         egui::ViewportId::from_hash_of("voicebridge_subtitles"),
         builder,
         move |ctx, _class| {
+            // Динамически применяем блокировку/разблокировку к уже открытому окну
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(!locked));
+
             let alpha = (opacity.clamp(0.2, 0.9) * 255.0) as u8;
-            let bg = egui::Color32::from_rgba_unmultiplied(110, 110, 110, alpha);
+            let bg = egui::Color32::from_rgba_unmultiplied(80, 80, 80, alpha);
 
             let frame = egui::Frame::none()
                 .fill(bg)
                 .rounding(10.0)
                 .inner_margin(10.0)
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)));
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                ));
 
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                 // --- ВЕРХНЯЯ ПАНЕЛЬ МАРШРУТИЗАЦИИ И КНОПОК ---
@@ -71,7 +79,10 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                             format!("Очередь: {}", q_count),
                         );
                         if ui
-                            .button(egui::RichText::new("■ Сброс").color(egui::Color32::from_rgb(248, 113, 113)))
+                            .button(
+                                egui::RichText::new("■ Сброс")
+                                    .color(egui::Color32::from_rgb(248, 113, 113)),
+                            )
                             .clicked()
                         {
                             state.trigger_reset();
@@ -82,14 +93,16 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     let pass_on = state.passthrough_active.load(Ordering::Relaxed);
                     let pass_btn = if pass_on {
                         egui::Button::new(
-                            egui::RichText::new("🎙 Перехват: ВКЛ")
+                            egui::RichText::new("● Перехват: ВКЛ")
                                 .color(egui::Color32::WHITE)
                                 .strong(),
                         )
                         .fill(egui::Color32::from_rgb(220, 38, 38))
                     } else {
                         egui::Button::new(
-                            egui::RichText::new("🎙 Перехват").color(egui::Color32::LIGHT_GRAY),
+                            egui::RichText::new("Перехват")
+                                .color(egui::Color32::from_rgb(24, 26, 30))
+                                .strong(),
                         )
                     };
                     if ui
@@ -108,7 +121,11 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                             }
                         }
                         let lock_icon = if locked { "🔒" } else { "🔓" };
-                        if ui.small_button(lock_icon).on_hover_text("Закрепить (клики сквозь окно)").clicked() {
+                        if ui
+                            .small_button(lock_icon)
+                            .on_hover_text("Закрепить (клики сквозь окно)")
+                            .clicked()
+                        {
                             if let Ok(mut cfg) = state.config.write() {
                                 cfg.subtitles.locked = !cfg.subtitles.locked;
                                 let _ = cfg.save();
@@ -119,13 +136,15 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                         }
                         if ui.small_button("A+").clicked() {
                             if let Ok(mut cfg) = state.config.write() {
-                                cfg.subtitles.font_size = (cfg.subtitles.font_size + 2.0).min(48.0);
+                                cfg.subtitles.font_size =
+                                    (cfg.subtitles.font_size + 2.0).min(48.0);
                                 let _ = cfg.save();
                             }
                         }
                         if ui.small_button("A−").clicked() {
                             if let Ok(mut cfg) = state.config.write() {
-                                cfg.subtitles.font_size = (cfg.subtitles.font_size - 2.0).max(14.0);
+                                cfg.subtitles.font_size =
+                                    (cfg.subtitles.font_size - 2.0).max(14.0);
                                 let _ = cfg.save();
                             }
                         }
@@ -153,6 +172,47 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                             .color(egui::Color32::WHITE),
                     );
                 });
+
+                // --- УГОЛОК РАСТЯГИВАНИЯ ОКНА (правый нижний угол) ---
+                if !locked {
+                    let rect = ctx.screen_rect();
+                    let grip_size = 18.0_f32;
+                    let grip_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.max.x - grip_size, rect.max.y - grip_size),
+                        rect.max,
+                    );
+                    let grip_resp = ui.interact(
+                        grip_rect,
+                        egui::Id::new("subtitle_resize_grip"),
+                        egui::Sense::click_and_drag(),
+                    );
+
+                    // Рисуем 3 диагональные насечки в правом нижнем углу
+                    let painter = ui.painter();
+                    let stroke = egui::Stroke::new(
+                        1.5_f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+                    );
+                    for i in 0..3 {
+                        let offset = 4.0_f32 + (i as f32) * 4.0_f32;
+                        painter.line_segment(
+                            [
+                                egui::pos2(rect.max.x - offset, rect.max.y - 2.0_f32),
+                                egui::pos2(rect.max.x - 2.0_f32, rect.max.y - offset),
+                            ],
+                            stroke,
+                        );
+                    }
+
+                    if grip_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                    }
+                    if grip_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(
+                            egui::ResizeDirection::SouthEast,
+                        ));
+                    }
+                }
             });
         },
     );
