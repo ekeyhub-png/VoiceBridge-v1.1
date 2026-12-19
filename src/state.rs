@@ -84,17 +84,17 @@ impl SharedState {
     pub fn toggle_passthrough(&self) -> bool {
         let was_active = self.passthrough_active.fetch_xor(true, Ordering::SeqCst);
         let now_active = !was_active;
-        if now_active {
-            // Сбрасываем текущую озвучку и очередь, чтобы живой голос не накладывался на TTS
-            self.trigger_reset();
-            if let Ok(mut msg) = self.status_message.write() {
-                *msg = "Перехват (живой микрофон)".to_string();
-            }
-        } else {
-            self.reset_signal.store(false, Ordering::SeqCst);
-            if let Ok(mut msg) = self.status_message.write() {
-                *msg = "Готов".to_string();
-            }
+        self.reset_signal.store(false, Ordering::SeqCst);
+        self.queue_count.store(0, Ordering::SeqCst);
+        if let Ok(mut r) = self.routing.write() {
+            *r = RoutingState::default();
+        }
+        if let Ok(mut msg) = self.status_message.write() {
+            *msg = if now_active {
+                "Перехват (живой микрофон)".to_string()
+            } else {
+                "Готов".to_string()
+            };
         }
         now_active
     }
