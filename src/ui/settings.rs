@@ -29,7 +29,7 @@ pub fn render_settings_window(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
 
 fn render_models_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
     if let Ok(mut cfg) = app.state.config.write() {
-        ui.label(egui::RichText::new("Groq API Key (для Whisper STT):").strong());
+        ui.label(egui::RichText::new("Groq API Key (опционально — если пусто, речь распознаёт Google AI Studio):").strong());
         ui.add(egui::TextEdit::singleline(&mut cfg.groq_api_key).password(true).desired_width(f32::INFINITY));
         ui.add_space(6.0);
 

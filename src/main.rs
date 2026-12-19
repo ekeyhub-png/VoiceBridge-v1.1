@@ -8,7 +8,7 @@ mod ui;
 
 use crate::audio::{list_audio_devices, play_mp3_to_device, spawn_mic_listener, spawn_passthrough_output};
 use crate::config::AppConfig;
-use crate::net::{synthesize_edge_tts, transcribe_groq, translate_with_router};
+use crate::net::{synthesize_edge_tts, transcribe_audio, translate_with_router};
 use crate::state::{RoutingState, SharedState, StageStatus};
 use crate::ui::VoiceBridgeApp;
 use std::sync::atomic::Ordering;
@@ -105,7 +105,7 @@ fn main() -> eframe::Result<()> {
             }
 
             // 1. STT
-            let ru_text = match transcribe_groq(&cfg, wav_bytes, "ru").await {
+            let ru_text = match transcribe_audio(&cfg, wav_bytes, "ru").await {
                 Ok(t) if !t.is_empty() => t,
                 Ok(_) => {
                     state_net.queue_count.fetch_sub(1, Ordering::SeqCst);

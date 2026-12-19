@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, ModelConfig, ProviderKind};
 use anyhow::{anyhow, Result};
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::json;
@@ -15,7 +16,70 @@ pub fn build_http_client(cfg: &AppConfig) -> Result<Client> {
     Ok(builder.build()?)
 }
 
-/// 1. STT: Groq Whisper Turbo
+/// 1. Универсальный STT: если задан Groq API Key — через Groq Whisper,
+/// иначе — напрямую через ключ Google AI Studio (Gemini Flash, без Groq)
+pub async fn transcribe_audio(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) -> Result<String> {
+    if !cfg.groq_api_key.trim().is_empty() {
+        return transcribe_groq(cfg, wav_bytes, lang).await;
+    }
+    transcribe_gemini(cfg, wav_bytes, lang).await
+}
+
+async fn transcribe_gemini(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) -> Result<String> {
+    let api_key = cfg
+        .models
+        .iter()
+        .find(|m| m.provider == ProviderKind::Gemini && !m.api_key.trim().is_empty())
+        .map(|m| m.api_key.trim().to_string())
+        .ok_or_else(|| anyhow!("Вставьте ключ Google AI Studio в настройках"))?;
+
+    let client = build_http_client(cfg)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
+    let prompt = if lang == "ru" {
+        "Transcribe the following spoken Russian audio verbatim. Output ONLY the exact Russian text. If there is only silence or noise, output an empty string."
+    } else {
+        "Transcribe the following spoken audio verbatim. Output ONLY the exact text. If there is only silence or noise, output an empty string."
+    };
+
+    let body = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "text": prompt },
+                { "inline_data": { "mime_type": "audio/wav", "data": b64 } }
+            ]
+        }],
+        "generationConfig": { "temperature": 0.0 }
+    });
+
+    let mut last_err = anyhow!("Gemini STT error");
+    for model_id in ["gemini-2.5-flash", "gemini-2.0-flash"] {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            model_id, api_key
+        );
+        match client.post(&url).json(&body).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let val: serde_json::Value = resp.json().await?;
+                let out = val["candidates"][0]["content"]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                return Ok(out);
+            }
+            Ok(resp) => {
+                last_err = anyhow!("Gemini STT ({}): {}", model_id, resp.status());
+            }
+            Err(e) => {
+                last_err = anyhow!("Gemini STT ({}): {}", model_id, e);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// 1b. STT: Groq Whisper Turbo (если задан ключ Groq)
 pub async fn transcribe_groq(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) -> Result<String> {
     if cfg.groq_api_key.trim().is_empty() {
         return Err(anyhow!("Не задан Groq API Key в настройках"));
