@@ -123,22 +123,20 @@ pub fn spawn_passthrough_output(
     });
 }
 
-/// Кодирование сэмплов f32 (mono) в WAV-байты для отправки в Groq Whisper
-pub fn encode_wav_16k(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
-    let mut cursor = Cursor::new(Vec::new());
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
-    for &s in samples {
-        let clamped = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-        writer.write_sample(clamped)?;
-    }
-    writer.finalize()?;
-    Ok(cursor.into_inner())
+/// Кодирование сэмплов f32 (mono) в OGG Vorbis для отправки в Gemini / Groq Whisper
+pub fn encode_ogg_vorbis(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
+    use std::num::{NonZeroU32, NonZeroU8};
+    use vorbis_rs::VorbisEncoderBuilder;
+
+    let sr = NonZeroU32::new(sample_rate)
+        .ok_or_else(|| anyhow::anyhow!("Некорректная частота дискретизации"))?;
+    let ch = NonZeroU8::new(1).unwrap();
+
+    let mut ogg_buf = Vec::new();
+    let mut encoder = VorbisEncoderBuilder::new(sr, ch, &mut ogg_buf)?.build()?;
+    encoder.encode_audio_block(&[samples])?;
+    encoder.finish()?;
+    Ok(ogg_buf)
 }
 
 /// Фоновый поток захвата микрофона:
