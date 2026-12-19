@@ -56,7 +56,7 @@ fn get_windows_system_proxy() -> Option<String> {
 }
 
 pub fn build_http_client(cfg: &AppConfig) -> Result<Client> {
-    let mut builder = Client::builder().timeout(std::time::Duration::from_secs(20));
+    let mut builder = Client::builder().timeout(std::time::Duration::from_secs(10));
     if cfg.use_proxy && !cfg.proxy.trim().is_empty() {
         builder = builder.proxy(reqwest::Proxy::all(cfg.proxy.trim())?);
     } else if std::env::var("HTTPS_PROXY").is_err() && std::env::var("HTTP_PROXY").is_err() {
@@ -108,6 +108,7 @@ async fn discover_gemini_flash_models(client: &Client, api_key: &str) -> Vec<Str
                             && !low.contains("tts")
                             && !low.contains("embedding")
                             && !low.contains("2.0")
+                            && !low.contains("omni")
                         {
                             found.push(id.to_string());
                         }
@@ -216,7 +217,8 @@ No markdown fences, no extra text."#,
                 errs.push(format!("{} ({}): {}", model_id, status, short));
             }
             Err(e) => {
-                errs.push(format!("{}: {}", model_id, e));
+                let clean_e = e.to_string().split("?key=").next().unwrap_or("network error").to_string();
+                errs.push(format!("{}: {}", model_id, clean_e));
             }
         }
     }
