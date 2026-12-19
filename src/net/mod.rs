@@ -483,20 +483,33 @@ pub async fn synthesize_edge_tts(
     pitch_hz: i32,
     rate_percent: i32,
 ) -> Result<Vec<u8>> {
+    let (mp3, _) = synthesize_edge_tts_with_diag(cfg, text, voice, pitch_hz, rate_percent).await?;
+    Ok(mp3)
+}
+
+/// Возвращает (mp3_bytes, Option<причина_сбоя_Edge_если_сработал_фоллбэк>)
+pub async fn synthesize_edge_tts_with_diag(
+    cfg: &AppConfig,
+    text: &str,
+    voice: &str,
+    pitch_hz: i32,
+    rate_percent: i32,
+) -> Result<(Vec<u8>, Option<String>)> {
     let ws_res = tokio::time::timeout(
         std::time::Duration::from_secs(7),
         synthesize_edge_tts_ws(cfg, text, voice, pitch_hz, rate_percent),
     )
     .await
-    .unwrap_or_else(|_| Err(anyhow!("Edge TTS timeout")));
+    .unwrap_or_else(|_| Err(anyhow!("Edge TTS timeout (7s)")));
 
     match ws_res {
-        Ok(mp3) => Ok(mp3),
+        Ok(mp3) => Ok((mp3, None)),
         Err(edge_err) => {
-            // Если Edge TTS всё же не прошёл — подхватываем через Google Translate TTS (один женский голос, без pitch)
+            let err_str = edge_err.to_string();
+            // Если Edge TTS не прошёл — подхватываем через Google Translate TTS (один женский голос, без pitch)
             match synthesize_google_tts(cfg, text).await {
-                Ok(mp3) => Ok(mp3),
-                Err(g_err) => Err(anyhow!("Edge: {} | Fallback: {}", edge_err, g_err)),
+                Ok(mp3) => Ok((mp3, Some(err_str))),
+                Err(g_err) => Err(anyhow!("Edge: {} | Fallback: {}", err_str, g_err)),
             }
         }
     }
