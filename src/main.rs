@@ -167,8 +167,9 @@ fn main() -> eframe::Result<()> {
                 r.tts = StageStatus::Active;
             }
 
-            // 3. Edge TTS
+            // 3. Edge TTS (с фоллбэком на Google TTS)
             match synthesize_edge_tts(
+                &cfg,
                 &en_text,
                 &cfg.tts.voice,
                 cfg.tts.pitch_hz,

@@ -452,19 +452,69 @@ async fn call_llm(
     }
 }
 
-/// 3. Microsoft Edge TTS (WebSocket, бесплатный, поддержка pitch и rate)
+/// Вычисление Sec-MS-GEC токена для Microsoft Edge TTS (без него сервер отдаёт 403 Forbidden)
+fn generate_sec_ms_gec() -> String {
+    use sha2::{Digest, Sha256};
+    const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+    const WIN_EPOCH: u64 = 11644473600;
+
+    let unix_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    let mut ticks = unix_secs + WIN_EPOCH;
+    ticks -= ticks % 300;
+    let ticks_100ns = ticks.saturating_mul(10_000_000);
+
+    let to_hash = format!("{}{}", ticks_100ns, TRUSTED_CLIENT_TOKEN);
+    let digest = Sha256::digest(to_hash.as_bytes());
+    digest.iter().map(|b| format!("{:02X}", b)).collect()
+}
+
+/// 3. Microsoft Edge TTS (WebSocket с Sec-MS-GEC) + автоматический фоллбэк на Google TTS
 pub async fn synthesize_edge_tts(
+    cfg: &AppConfig,
     text: &str,
     voice: &str,
     pitch_hz: i32,
     rate_percent: i32,
 ) -> Result<Vec<u8>> {
-    let url = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-    let mut request = url.into_client_request()?;
-    request.headers_mut().insert(
-        "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0".parse()?,
+    match synthesize_edge_tts_ws(text, voice, pitch_hz, rate_percent).await {
+        Ok(mp3) => Ok(mp3),
+        Err(edge_err) => {
+            // Если Edge TTS вернул 403 или оборвался — подхватываем через Google Translate TTS (через прокси Happ)
+            match synthesize_google_tts(cfg, text).await {
+                Ok(mp3) => Ok(mp3),
+                Err(g_err) => Err(anyhow!("Edge: {} | Fallback: {}", edge_err, g_err)),
+            }
+        }
+    }
+}
+
+async fn synthesize_edge_tts_ws(
+    text: &str,
+    voice: &str,
+    pitch_hz: i32,
+    rate_percent: i32,
+) -> Result<Vec<u8>> {
+    let conn_id = Uuid::new_v4().simple().to_string();
+    let sec_ms_gec = generate_sec_ms_gec();
+    let url = format!(
+        "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1\
+         ?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4\
+         &Sec-MS-GEC={}&Sec-MS-GEC-Version=1-130.0.2849.68&ConnectionId={}",
+        sec_ms_gec, conn_id
     );
+
+    let mut request = url.into_client_request()?;
+    let headers = request.headers_mut();
+    headers.insert(
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0".parse()?,
+    );
+    headers.insert(
+        "Origin",
+        "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold".parse()?,
+    );
+    headers.insert("Pragma", "no-cache".parse()?);
+    headers.insert("Cache-Control", "no-cache".parse()?);
 
     let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
     let req_id = Uuid::new_v4().simple().to_string();
@@ -529,4 +579,31 @@ pub async fn synthesize_edge_tts(
         return Err(anyhow!("Edge TTS вернул пустой аудиопоток"));
     }
     Ok(audio_bytes)
+}
+
+async fn synthesize_google_tts(cfg: &AppConfig, text: &str) -> Result<Vec<u8>> {
+    let client = build_http_client(cfg)?;
+    let resp = client
+        .get("https://translate.google.com/translate_tts")
+        .query(&[
+            ("ie", "UTF-8"),
+            ("client", "tw-ob"),
+            ("tl", "en"),
+            ("q", text),
+        ])
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        )
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        return Err(anyhow!("HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().await?.to_vec();
+    if bytes.is_empty() {
+        return Err(anyhow!("Пустой ответ Google TTS"));
+    }
+    Ok(bytes)
 }

@@ -184,6 +184,7 @@ pub fn spawn_mic_listener(
         let mut buffer: Vec<f32> = Vec::new();
         let mut speaking = false;
         let mut silence_frames: usize = 0;
+        let mut voiced_frames: usize = 0;
 
         let stream = device.build_input_stream(
             &config.into(),
@@ -205,6 +206,7 @@ pub fn spawn_mic_listener(
                     buffer.clear();
                     speaking = false;
                     silence_frames = 0;
+                    voiced_frames = 0;
                     let _ = pass_cb.try_send((sample_rate, mono_chunk));
                     return;
                 }
@@ -213,6 +215,7 @@ pub fn spawn_mic_listener(
                     buffer.clear();
                     speaking = false;
                     silence_frames = 0;
+                    voiced_frames = 0;
                     return;
                 }
 
@@ -220,13 +223,16 @@ pub fn spawn_mic_listener(
                     .config
                     .read()
                     .map(|c| (c.audio.vad_threshold, c.audio.vad_pause_ms, c.audio.queue_limit))
-                    .unwrap_or((0.02, 350, 3));
+                    .unwrap_or((0.035, 350, 3));
 
                 let pause_samples = (sample_rate as usize * pause_ms as usize) / 1000;
+                // Минимум 220 мс реального голоса выше порога — отсекает одиночные клики клавиатуры и мыши
+                let min_voiced_samples = (sample_rate as usize * 220) / 1000;
 
                 if rms >= threshold {
                     speaking = true;
                     silence_frames = 0;
+                    voiced_frames += mono_chunk.len();
                     buffer.extend_from_slice(&mono_chunk);
                 } else if speaking {
                     buffer.extend_from_slice(&mono_chunk);
@@ -234,7 +240,7 @@ pub fn spawn_mic_listener(
                     if silence_frames >= pause_samples {
                         speaking = false;
                         silence_frames = 0;
-                        if buffer.len() > (sample_rate as usize / 3) {
+                        if voiced_frames >= min_voiced_samples {
                             let current_q = state_cb.queue_count.load(Ordering::SeqCst);
                             if current_q < queue_limit {
                                 if let Ok(wav) = encode_wav_16k(&buffer, sample_rate) {
@@ -242,6 +248,7 @@ pub fn spawn_mic_listener(
                                 }
                             }
                         }
+                        voiced_frames = 0;
                         buffer.clear();
                     }
                 }

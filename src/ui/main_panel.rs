@@ -165,12 +165,14 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                             cfg_changed = true;
                         }
                         if ui.button("Тест").on_hover_text("Прослушать в наушниках (без VB-Cable)").clicked() {
+                            let cfg_clone = cfg.clone();
                             let voice = cfg.tts.voice.clone();
                             let pitch = cfg.tts.pitch_hz;
                             let rate = cfg.tts.rate_percent;
                             let st = app.state.clone();
                             app.rt.spawn(async move {
                                 if let Ok(mp3) = synthesize_edge_tts(
+                                    &cfg_clone,
                                     "Hey! Just checking how my voice sounds right now.",
                                     &voice,
                                     pitch,
