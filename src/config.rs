@@ -116,7 +116,7 @@ impl Default for AppConfig {
                 output_device: "CABLE Input (VB-Audio Virtual Cable)".to_string(),
                 vad_mode: true,
                 vad_pause_ms: 350,
-                vad_threshold: 0.02,
+                vad_threshold: 0.035,
                 queue_limit: 3,
             },
             tts: TtsConfig {

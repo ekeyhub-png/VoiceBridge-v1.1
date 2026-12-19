@@ -8,7 +8,7 @@ mod ui;
 
 use crate::audio::{list_audio_devices, play_mp3_to_device, spawn_mic_listener, spawn_passthrough_output};
 use crate::config::AppConfig;
-use crate::net::{synthesize_edge_tts, transcribe_audio, translate_with_router};
+use crate::net::{synthesize_edge_tts, transcribe_audio, translate_audio_gemini_direct, translate_with_router};
 use crate::state::{RoutingState, SharedState, StageStatus};
 use crate::ui::VoiceBridgeApp;
 use std::sync::atomic::Ordering;
@@ -104,32 +104,60 @@ fn main() -> eframe::Result<()> {
                 r.send = StageStatus::Idle;
             }
 
-            // 1. STT
-            let ru_text = match transcribe_audio(&cfg, wav_bytes, "ru").await {
-                Ok(t) if !t.is_empty() => t,
-                Ok(_) => {
-                    state_net.finish_failed_item();
-                    continue;
-                }
-                Err(e) => {
-                    if let Ok(mut m) = state_net.status_message.write() {
-                        *m = format!("STT: {}", e);
+            // 1 & 2. Распознавание + Перевод
+            let (ru_text, en_text) = if cfg.groq_api_key.trim().is_empty() {
+                match translate_audio_gemini_direct(&cfg, wav_bytes).await {
+                    Ok((ru, en)) if !en.is_empty() => (ru, en),
+                    Ok(_) => {
+                        state_net.finish_failed_item();
+                        continue;
                     }
-                    state_net.finish_failed_item();
-                    continue;
-                }
-            };
-
-            // 2. LLM
-            let en_text = match translate_with_router(&cfg, &ru_text).await {
-                Ok(t) => t,
-                Err(e) => {
-                    if let Ok(mut m) = state_net.status_message.write() {
-                        *m = format!("LLM: {}", e);
+                    Err(e) => {
+                        let err_msg = format!("LLM: {}", e);
+                        if let Ok(mut m) = state_net.status_message.write() {
+                            *m = err_msg.clone();
+                        }
+                        if let Ok(mut sub) = state_net.subtitle_text.write() {
+                            *sub = err_msg;
+                        }
+                        state_net.finish_failed_item();
+                        continue;
                     }
-                    state_net.finish_failed_item();
-                    continue;
                 }
+            } else {
+                let ru = match transcribe_audio(&cfg, wav_bytes, "ru").await {
+                    Ok(t) if !t.is_empty() => t,
+                    Ok(_) => {
+                        state_net.finish_failed_item();
+                        continue;
+                    }
+                    Err(e) => {
+                        let err_msg = format!("STT: {}", e);
+                        if let Ok(mut m) = state_net.status_message.write() {
+                            *m = err_msg.clone();
+                        }
+                        if let Ok(mut sub) = state_net.subtitle_text.write() {
+                            *sub = err_msg;
+                        }
+                        state_net.finish_failed_item();
+                        continue;
+                    }
+                };
+                let en = match translate_with_router(&cfg, &ru).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let err_msg = format!("LLM: {}", e);
+                        if let Ok(mut m) = state_net.status_message.write() {
+                            *m = err_msg.clone();
+                        }
+                        if let Ok(mut sub) = state_net.subtitle_text.write() {
+                            *sub = err_msg;
+                        }
+                        state_net.finish_failed_item();
+                        continue;
+                    }
+                };
+                (ru, en)
             };
 
             state_net.push_log(ru_text, en_text.clone());
@@ -161,8 +189,12 @@ fn main() -> eframe::Result<()> {
                     let _ = play_tx.send(mp3).await;
                 }
                 Err(e) => {
+                    let err_msg = format!("TTS: {}", e);
                     if let Ok(mut m) = state_net.status_message.write() {
-                        *m = format!("TTS: {}", e);
+                        *m = err_msg.clone();
+                    }
+                    if let Ok(mut sub) = state_net.subtitle_text.write() {
+                        *sub = err_msg;
                     }
                     state_net.finish_failed_item();
                 }

@@ -67,8 +67,91 @@ pub fn build_http_client(cfg: &AppConfig) -> Result<Client> {
     Ok(builder.build()?)
 }
 
-/// 1. Универсальный STT: если задан Groq API Key — через Groq Whisper,
-/// иначе — напрямую через ключ Google AI Studio (Gemini Flash, без Groq)
+/// 1. Прямой перевод аудио (RU audio -> (RU text, EN text)) за ОДИН запрос к Google AI Studio.
+/// Экономит лимиты API в 2-3 раза и ускоряет ответ.
+pub async fn translate_audio_gemini_direct(
+    cfg: &AppConfig,
+    wav_bytes: Vec<u8>,
+) -> Result<(String, String)> {
+    let api_key = cfg
+        .models
+        .iter()
+        .find(|m| m.provider == ProviderKind::Gemini && !m.api_key.trim().is_empty())
+        .map(|m| m.api_key.trim().to_string())
+        .ok_or_else(|| anyhow!("Вставьте ключ Google AI Studio в настройках"))?;
+
+    let client = build_http_client(cfg)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
+    let style_prompt = cfg.build_system_prompt();
+
+    let instruction = format!(
+        "{}
+
+         Listen to the Russian speech in the attached audio.
+         If there is only silence, breathing, or background noise, return strictly: {{"ru":"","en":""}}
+         Otherwise return ONLY a valid JSON object with two string fields:
+         {{"ru":"exact Russian transcript","en":"natural English translation ready for TTS"}}
+         No markdown fences, no extra text.",
+        style_prompt
+    );
+
+    let body = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "text": instruction },
+                { "inline_data": { "mime_type": "audio/wav", "data": b64 } }
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.4,
+            "responseMimeType": "application/json"
+        }
+    });
+
+    let mut errs = Vec::new();
+    for model_id in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            model_id, api_key
+        );
+        match client.post(&url).json(&body).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let val: serde_json::Value = resp.json().await?;
+                let raw = val["candidates"][0]["content"]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim();
+                if raw.is_empty() {
+                    return Ok((String::new(), String::new()));
+                }
+                let cleaned = raw
+                    .trim_start_matches("```json")
+                    .trim_start_matches("```")
+                    .trim_end_matches("```")
+                    .trim();
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(cleaned) {
+                    let ru = parsed["ru"].as_str().unwrap_or("").trim().to_string();
+                    let en = parsed["en"].as_str().unwrap_or("").trim().to_string();
+                    return Ok((ru, en));
+                }
+                return Ok((String::from("(речь)"), cleaned.to_string()));
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                let short: String = txt.chars().take(90).collect();
+                errs.push(format!("{} ({}): {}", model_id, status, short));
+            }
+            Err(e) => {
+                errs.push(format!("{}: {}", model_id, e));
+            }
+        }
+    }
+    Err(anyhow!("{}", errs.join(" | ")))
+}
+
+/// 1a. Универсальный STT (используется, если задан Groq API Key)
 pub async fn transcribe_audio(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) -> Result<String> {
     if !cfg.groq_api_key.trim().is_empty() {
         return transcribe_groq(cfg, wav_bytes, lang).await;
@@ -104,7 +187,7 @@ async fn transcribe_gemini(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) -> R
     });
 
     let mut last_err = anyhow!("Gemini STT error");
-    for model_id in ["gemini-2.5-flash", "gemini-2.0-flash"] {
+    for model_id in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
             model_id, api_key

@@ -53,13 +53,13 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             let pass_btn = if pass_on {
                 egui::Button::new(
-                    egui::RichText::new("🎙 Перехват активен (живой голос в эфире)")
+                    egui::RichText::new("● Перехват активен (живой голос в эфире)")
                         .color(egui::Color32::WHITE)
                         .strong(),
                 )
                 .fill(egui::Color32::from_rgb(220, 38, 38))
             } else {
-                egui::Button::new("🎙 Перехват (живой микрофон без перевода)")
+                egui::Button::new("Перехват (живой микрофон без перевода)")
             };
             if ui.add_sized([ui.available_width(), 26.0], pass_btn).clicked() {
                 app.state.toggle_passthrough();
