@@ -12,7 +12,6 @@ use crate::net::{synthesize_edge_tts, transcribe_groq, translate_with_router};
 use crate::state::{RoutingState, SharedState, StageStatus};
 use crate::ui::VoiceBridgeApp;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 

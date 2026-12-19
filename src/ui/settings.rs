@@ -68,8 +68,9 @@ fn render_presets_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_add = cfg.presets.len() < 3;
                 if ui.add_enabled(can_add, egui::Button::new("+ Добавить пресет")).clicked() {
+                    let next_num = cfg.presets.len() + 1;
                     cfg.presets.push(PromptPreset {
-                        name: format!("Пресет {}", cfg.presets.len() + 1),
+                        name: format!("Пресет {}", next_num),
                         prompt: String::new(),
                     });
                     let idx = cfg.presets.len() - 1;

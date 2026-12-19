@@ -73,11 +73,13 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                         .width(ui.available_width())
                         .selected_text(current_name)
                         .show_ui(ui, |ui| {
+                            let mut selected = cfg.active_model_index;
                             for (i, m) in cfg.models.iter().enumerate() {
-                                if ui.selectable_value(&mut cfg.active_model_index, i, &m.name).changed() {
+                                if ui.selectable_value(&mut selected, i, &m.name).changed() {
                                     cfg_changed = true;
                                 }
                             }
+                            cfg.active_model_index = selected;
                         });
 
                     if ui.checkbox(&mut cfg.auto_fallback, "Авто-фоллбэк при ошибке").changed() {
@@ -214,11 +216,15 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                                 cfg.active_preset_index = -1;
                                 cfg_changed = true;
                             }
+                            let mut clicked_preset = None;
                             for (i, p) in cfg.presets.iter().enumerate() {
                                 if ui.selectable_label(cfg.active_preset_index == i as i32, &p.name).clicked() {
-                                    cfg.active_preset_index = i as i32;
-                                    cfg_changed = true;
+                                    clicked_preset = Some(i as i32);
                                 }
+                            }
+                            if let Some(idx) = clicked_preset {
+                                cfg.active_preset_index = idx;
+                                cfg_changed = true;
                             }
                         });
                     }

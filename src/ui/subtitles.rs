@@ -50,7 +50,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                 .fill(bg)
                 .rounding(10.0)
                 .inner_margin(10.0)
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)));
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)));
 
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                 // --- ВЕРХНЯЯ ПАНЕЛЬ МАРШРУТИЗАЦИИ И КНОПОК ---
