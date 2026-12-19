@@ -323,15 +323,23 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
             // --- ПОСЛЕДНИЕ ФРАЗЫ ---
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(egui::RichText::new("ПОСЛЕДНИЕ ФРАЗЫ").small().strong().color(egui::Color32::GRAY));
-                if let Ok(logs) = app.state.logs.read() {
-                    if logs.is_empty() {
-                        ui.label(egui::RichText::new("Пока пусто...").weak().italics());
-                    } else {
-                        for entry in logs.iter().rev().take(3) {
-                            ui.label(format!("RU: {} → EN: {}", entry.ru, entry.en));
+                egui::ScrollArea::vertical()
+                    .id_salt("recent_phrases_scroll")
+                    .min_scrolled_height(180.0)
+                    .max_height(240.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Ok(logs) = app.state.logs.read() {
+                            if logs.is_empty() {
+                                ui.label(egui::RichText::new("Пока пусто...").weak().italics());
+                            } else {
+                                for entry in logs.iter().rev().take(12) {
+                                    ui.label(format!("RU: {} → EN: {}", entry.ru, entry.en));
+                                    ui.add_space(4.0);
+                                }
+                            }
                         }
-                    }
-                }
+                    });
             });
 
             ui.add_space(8.0);
