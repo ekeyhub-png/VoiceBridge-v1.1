@@ -1,17 +1,20 @@
 use crate::audio::{list_audio_devices, play_mp3_to_device};
-use crate::net::synthesize_edge_tts;
+use crate::net::synthesize_edge_tts_with_diag;
 use crate::ui::{SettingsTab, VoiceBridgeApp};
 use eframe::egui;
 use std::sync::atomic::Ordering;
 
 const EDGE_VOICES: &[&str] = &[
+    "en-GB-SoniaNeural",
+    "en-GB-LibbyNeural",
+    "en-US-AvaMultilingualNeural",
+    "en-US-EmmaMultilingualNeural",
+    "en-AU-NatashaNeural",
     "en-US-AvaNeural",
     "en-US-AriaNeural",
     "en-US-JennyNeural",
-    "en-US-EmmaNeural",
-    "en-GB-SoniaNeural",
-    "en-US-AndrewNeural",
-    "en-US-BrianNeural",
+    "en-US-AndrewMultilingualNeural",
+    "en-US-BrianMultilingualNeural",
 ];
 
 pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
@@ -170,19 +173,40 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                             let pitch = cfg.tts.pitch_hz;
                             let rate = cfg.tts.rate_percent;
                             let st = app.state.clone();
+                            if let Ok(mut m) = st.status_message.write() {
+                                *m = "Тест Edge TTS...".to_string();
+                            }
                             app.rt.spawn(async move {
-                                if let Ok(mp3) = synthesize_edge_tts(
+                                match synthesize_edge_tts_with_diag(
                                     &cfg_clone,
-                                    "Hey! Just checking how my voice sounds right now.",
+                                    "Design is where imagination takes shape into reality.",
                                     &voice,
                                     pitch,
                                     rate,
                                 )
                                 .await
                                 {
-                                    let _ = std::thread::spawn(move || {
-                                        let _ = play_mp3_to_device(mp3, None, st);
-                                    });
+                                    Ok((mp3, None)) => {
+                                        if let Ok(mut m) = st.status_message.write() {
+                                            *m = format!("Edge TTS OK ({})", voice);
+                                        }
+                                        let _ = std::thread::spawn(move || {
+                                            let _ = play_mp3_to_device(mp3, None, st);
+                                        });
+                                    }
+                                    Ok((mp3, Some(edge_err))) => {
+                                        if let Ok(mut m) = st.status_message.write() {
+                                            *m = format!("TTS: Edge отпал ({}) -> Google", edge_err);
+                                        }
+                                        let _ = std::thread::spawn(move || {
+                                            let _ = play_mp3_to_device(mp3, None, st);
+                                        });
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut m) = st.status_message.write() {
+                                            *m = format!("TTS: {}", e);
+                                        }
+                                    }
                                 }
                             });
                         }
