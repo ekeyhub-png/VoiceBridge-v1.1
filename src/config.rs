@@ -120,8 +120,8 @@ impl Default for AppConfig {
                 queue_limit: 3,
             },
             tts: TtsConfig {
-                voice: "en-US-AndrewNeural".to_string(),
-                pitch_hz: 0,
+                voice: "en-GB-SoniaNeural".to_string(),
+                pitch_hz: -8,
                 rate_percent: 0,
             },
             subtitles: SubtitleConfig {
