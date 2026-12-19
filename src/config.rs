@@ -115,7 +115,7 @@ impl Default for AppConfig {
                 input_device: String::new(),
                 output_device: String::new(),
                 vad_mode: true,
-                vad_pause_ms: 350,
+                vad_pause_ms: 2000,
                 vad_threshold: 0.035,
                 queue_limit: 3,
             },

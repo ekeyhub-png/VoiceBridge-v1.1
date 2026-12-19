@@ -42,6 +42,10 @@ impl VoiceBridgeApp {
 }
 
 impl eframe::App for VoiceBridgeApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 1. Главная панель управления
         main_panel::render_main_panel(self, ctx);

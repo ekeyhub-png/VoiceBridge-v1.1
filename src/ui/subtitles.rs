@@ -51,7 +51,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
             let clamped = opacity.clamp(0.0, 0.9);
             let alpha = (clamped * 255.0) as u8;
             let border_alpha = if clamped < 0.05 { 0 } else { (clamped * 90.0).min(45.0) as u8 };
-            let bg = egui::Color32::from_rgba_unmultiplied(80, 80, 80, alpha);
+            let bg = egui::Color32::from_rgba_unmultiplied(24, 26, 30, alpha);
 
             let frame = egui::Frame::none()
                 .fill(bg)
@@ -93,28 +93,88 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     }
 
                     ui.add_space(6.0);
-                    let pass_on = state.passthrough_active.load(Ordering::Relaxed);
-                    let pass_btn = if pass_on {
+                    // Кнопка «Мьют»
+                    let is_muted = state.muted.load(Ordering::Relaxed);
+                    let mute_btn = if is_muted {
                         egui::Button::new(
-                            egui::RichText::new("● Перехват: ВКЛ")
+                            egui::RichText::new("Мьют")
                                 .color(egui::Color32::WHITE)
                                 .strong(),
                         )
                         .fill(egui::Color32::from_rgb(220, 38, 38))
                     } else {
                         egui::Button::new(
-                            egui::RichText::new("Перехват")
+                            egui::RichText::new("Мьют")
                                 .color(egui::Color32::from_rgb(24, 26, 30))
                                 .strong(),
                         )
                     };
                     if ui
-                        .add(pass_btn)
-                        .on_hover_text("Прямая передача вашего голоса в VB-Cable без перевода")
+                        .add(mute_btn)
+                        .on_hover_text("Выключить микрофон (мьют)")
+                        .clicked()
+                    {
+                        state.toggle_mute();
+                    }
+
+                    // Кнопка «Перехват» (зелёная — звук напрямую) / «Захват голоса» (красная — перевод)
+                    let pass_on = state.passthrough_active.load(Ordering::Relaxed);
+                    let mode_btn = if pass_on {
+                        egui::Button::new(
+                            egui::RichText::new("Перехват")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(22, 163, 74))
+                    } else {
+                        egui::Button::new(
+                            egui::RichText::new("Захват голоса")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(220, 38, 38))
+                    };
+                    if ui
+                        .add(mode_btn)
+                        .on_hover_text("Зелёный: голос напрямую в VB-Cable | Красный: захват голоса на перевод")
                         .clicked()
                     {
                         state.toggle_passthrough();
                     }
+
+                    // Компактный индикатор уровня микрофона (видно, что звук идёт в программу)
+                    let lvl = state.mic_level.read().map(|v| *v).unwrap_or(0.0);
+                    let (meter_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(44.0, 14.0), egui::Sense::hover());
+                    let mp = ui.painter();
+                    mp.rect_filled(
+                        meter_rect,
+                        3.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 130),
+                    );
+                    let fill_w = (meter_rect.width() - 2.0) * lvl.clamp(0.0, 1.0);
+                    if fill_w > 1.0 {
+                        let fill_rect = egui::Rect::from_min_size(
+                            egui::pos2(meter_rect.min.x + 1.0, meter_rect.min.y + 1.0),
+                            egui::vec2(fill_w, meter_rect.height() - 2.0),
+                        );
+                        let meter_color = if is_muted {
+                            egui::Color32::GRAY
+                        } else if pass_on {
+                            egui::Color32::from_rgb(34, 197, 94)
+                        } else {
+                            egui::Color32::from_rgb(239, 68, 68)
+                        };
+                        mp.rect_filled(fill_rect, 2.0, meter_color);
+                    }
+                    mp.rect_stroke(
+                        meter_rect,
+                        3.0,
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+                        ),
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("Скрыть субтитры").clicked() {

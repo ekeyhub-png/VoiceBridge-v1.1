@@ -204,6 +204,18 @@ pub fn spawn_mic_listener(
                     *lvl = (rms * 5.0).min(1.0);
                 }
 
+                // Режим «Мьют»: полностью глушим микрофон
+                if state_cb.muted.load(Ordering::Relaxed) {
+                    buffer.clear();
+                    speaking = false;
+                    silence_frames = 0;
+                    voiced_frames = 0;
+                    if let Ok(mut lvl) = state_cb.mic_level.write() {
+                        *lvl = 0.0;
+                    }
+                    return;
+                }
+
                 // Режим «Перехват»: напрямую гоним сырой звук в VB-Cable без перевода
                 if state_cb.passthrough_active.load(Ordering::Relaxed) {
                     buffer.clear();

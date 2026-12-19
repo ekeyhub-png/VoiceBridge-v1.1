@@ -39,6 +39,7 @@ pub struct SharedState {
     pub config: RwLock<AppConfig>,
     pub translate_enabled: AtomicBool,
     pub passthrough_active: AtomicBool,
+    pub muted: AtomicBool,
     pub mic_level: RwLock<f32>,
     pub last_latency_sec: RwLock<f32>,
     pub routing: RwLock<RoutingState>,
@@ -57,6 +58,7 @@ impl SharedState {
             config: RwLock::new(config),
             translate_enabled: AtomicBool::new(false),
             passthrough_active: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
             mic_level: RwLock::new(0.0),
             last_latency_sec: RwLock::new(0.0),
             routing: RwLock::new(RoutingState::default()),
@@ -89,14 +91,38 @@ impl SharedState {
         if let Ok(mut r) = self.routing.write() {
             *r = RoutingState::default();
         }
+        if !now_active {
+            self.translate_enabled.store(true, Ordering::SeqCst);
+        }
         if let Ok(mut msg) = self.status_message.write() {
             *msg = if now_active {
                 "Перехват (живой микрофон)".to_string()
             } else {
-                "Готов".to_string()
+                "Захват голоса (перевод)".to_string()
             };
         }
         now_active
+    }
+
+    pub fn toggle_mute(&self) -> bool {
+        let was_muted = self.muted.fetch_xor(true, Ordering::SeqCst);
+        let now_muted = !was_muted;
+        if now_muted {
+            self.reset_signal.store(true, Ordering::SeqCst);
+            self.queue_count.store(0, Ordering::SeqCst);
+            if let Ok(mut r) = self.routing.write() {
+                *r = RoutingState::default();
+            }
+            if let Ok(mut msg) = self.status_message.write() {
+                *msg = "Мьют (микрофон выкл)".to_string();
+            }
+        } else {
+            self.reset_signal.store(false, Ordering::SeqCst);
+            if let Ok(mut msg) = self.status_message.write() {
+                *msg = "Готов".to_string();
+            }
+        }
+        now_muted
     }
 
     pub fn finish_failed_item(&self) {
