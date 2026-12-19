@@ -113,16 +113,16 @@ impl Default for AppConfig {
             groq_api_key: String::new(),
             audio: AudioConfig {
                 input_device: String::new(),
-                output_device: "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+                output_device: String::new(),
                 vad_mode: true,
                 vad_pause_ms: 350,
                 vad_threshold: 0.035,
                 queue_limit: 3,
             },
             tts: TtsConfig {
-                voice: "en-US-AvaNeural".to_string(),
-                pitch_hz: -10,
-                rate_percent: -5,
+                voice: "en-US-AndrewNeural".to_string(),
+                pitch_hz: 0,
+                rate_percent: 0,
             },
             subtitles: SubtitleConfig {
                 enabled: true,
