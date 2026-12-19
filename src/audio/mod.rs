@@ -39,14 +39,17 @@ fn find_output_device(target_device_name: Option<&str>) -> Result<rodio::cpal::D
 }
 
 /// Проигрывание MP3-байтов в указанное устройство вывода (или дефолтное, если имя пустое)
+/// playback_speed: 1.0 = нормально, 0.85 = на 15% медленнее и чуть ниже по тону
 pub fn play_mp3_to_device(
     mp3_bytes: Vec<u8>,
     target_device_name: Option<&str>,
     state: Arc<SharedState>,
+    playback_speed: f32,
 ) -> Result<()> {
     let device = find_output_device(target_device_name)?;
     let (_stream, stream_handle) = rodio::OutputStream::try_from_device(&device)?;
     let sink = rodio::Sink::try_new(&stream_handle)?;
+    sink.set_speed(playback_speed.clamp(0.5, 1.5));
     let source = rodio::Decoder::new(Cursor::new(mp3_bytes))?;
     sink.append(source);
 

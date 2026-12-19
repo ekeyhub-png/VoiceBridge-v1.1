@@ -122,7 +122,7 @@ impl Default for AppConfig {
             tts: TtsConfig {
                 voice: "en-GB-SoniaNeural".to_string(),
                 pitch_hz: -8,
-                rate_percent: 0,
+                rate_percent: -15,
             },
             subtitles: SubtitleConfig {
                 enabled: true,

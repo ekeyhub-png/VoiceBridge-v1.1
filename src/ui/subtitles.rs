@@ -48,7 +48,9 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(!locked));
 
-            let alpha = (opacity.clamp(0.2, 0.9) * 255.0) as u8;
+            let clamped = opacity.clamp(0.0, 0.9);
+            let alpha = (clamped * 255.0) as u8;
+            let border_alpha = if clamped < 0.05 { 0 } else { (clamped * 90.0).min(45.0) as u8 };
             let bg = egui::Color32::from_rgba_unmultiplied(80, 80, 80, alpha);
 
             let frame = egui::Frame::none()
@@ -57,7 +59,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                 .inner_margin(10.0)
                 .stroke(egui::Stroke::new(
                     1.0_f32,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha),
                 ));
 
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {

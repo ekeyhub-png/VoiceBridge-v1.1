@@ -138,7 +138,7 @@ fn render_audio_keys_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
         ui.add(egui::Slider::new(&mut cfg.audio.queue_limit, 1..=8).text("Лимит очереди (1–8)"));
         ui.add(egui::Slider::new(&mut cfg.audio.vad_pause_ms, 150..=1000).text("Пауза тишины (VAD, мс)"));
         ui.add(egui::Slider::new(&mut cfg.audio.vad_threshold, 0.005..=0.15).text("Порог микрофона (VAD)"));
-        ui.add(egui::Slider::new(&mut cfg.subtitles.bg_opacity, 0.2..=0.85).text("Прозрачность субтитров"));
+        ui.add(egui::Slider::new(&mut cfg.subtitles.bg_opacity, 0.0..=0.9).text("Непрозрачность фона субтитров"));
 
         ui.separator();
         ui.label(egui::RichText::new("Горячие клавиши").strong());

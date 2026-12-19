@@ -8,7 +8,7 @@ mod ui;
 
 use crate::audio::{list_audio_devices, play_mp3_to_device, spawn_mic_listener, spawn_passthrough_output};
 use crate::config::AppConfig;
-use crate::net::{synthesize_edge_tts, transcribe_audio, translate_audio_gemini_direct, translate_with_router};
+use crate::net::{synthesize_edge_tts_with_diag, transcribe_audio, translate_audio_gemini_direct, translate_with_router};
 use crate::state::{RoutingState, SharedState, StageStatus};
 use crate::ui::VoiceBridgeApp;
 use std::sync::atomic::Ordering;
@@ -37,7 +37,7 @@ fn main() -> eframe::Result<()> {
 
     // Канал захвата фраз с микрофона -> конвейер обработки -> строгая FIFO очередь вывода
     let (phrase_tx, mut phrase_rx) = mpsc::channel::<Vec<u8>>(8);
-    let (play_tx, mut play_rx) = mpsc::channel::<Vec<u8>>(8);
+    let (play_tx, mut play_rx) = mpsc::channel::<(Vec<u8>, f32)>(8);
 
     let (pass_tx, pass_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<f32>)>(16);
     spawn_passthrough_output(state.clone(), pass_rx);
@@ -46,7 +46,7 @@ fn main() -> eframe::Result<()> {
     // Воркер воспроизведения (строгая FIFO-очередь в VB-Cable)
     let state_play = state.clone();
     rt.spawn(async move {
-        while let Some(mp3_bytes) = play_rx.recv().await {
+        while let Some((mp3_bytes, speed)) = play_rx.recv().await {
             if state_play.reset_signal.load(Ordering::SeqCst) {
                 continue;
             }
@@ -60,7 +60,7 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or_default();
             let st_clone = state_play.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = play_mp3_to_device(mp3_bytes, Some(&out_dev), st_clone);
+                let _ = play_mp3_to_device(mp3_bytes, Some(&out_dev), st_clone, speed);
             })
             .await;
 
@@ -117,9 +117,7 @@ fn main() -> eframe::Result<()> {
                         if let Ok(mut m) = state_net.status_message.write() {
                             *m = err_msg.clone();
                         }
-                        if let Ok(mut sub) = state_net.subtitle_text.write() {
-                            *sub = err_msg;
-                        }
+
                         state_net.finish_failed_item();
                         continue;
                     }
@@ -136,9 +134,7 @@ fn main() -> eframe::Result<()> {
                         if let Ok(mut m) = state_net.status_message.write() {
                             *m = err_msg.clone();
                         }
-                        if let Ok(mut sub) = state_net.subtitle_text.write() {
-                            *sub = err_msg;
-                        }
+
                         state_net.finish_failed_item();
                         continue;
                     }
@@ -150,9 +146,7 @@ fn main() -> eframe::Result<()> {
                         if let Ok(mut m) = state_net.status_message.write() {
                             *m = err_msg.clone();
                         }
-                        if let Ok(mut sub) = state_net.subtitle_text.write() {
-                            *sub = err_msg;
-                        }
+
                         state_net.finish_failed_item();
                         continue;
                     }
@@ -167,8 +161,8 @@ fn main() -> eframe::Result<()> {
                 r.tts = StageStatus::Active;
             }
 
-            // 3. Edge TTS (с фоллбэком на Google TTS)
-            match synthesize_edge_tts(
+            // 3. Edge TTS (с фоллбэком на Google TTS + локальная регулировка скорости/тона)
+            match synthesize_edge_tts_with_diag(
                 &cfg,
                 &en_text,
                 &cfg.tts.voice,
@@ -177,7 +171,15 @@ fn main() -> eframe::Result<()> {
             )
             .await
             {
-                Ok(mp3) => {
+                Ok((mp3, fallback_err)) => {
+                    // Если сработал Google TTS, применяем скорость и pitch локально через rodio::Sink::set_speed
+                    let speed = if fallback_err.is_some() {
+                        let rate_factor = 1.0 + (cfg.tts.rate_percent as f32 / 100.0);
+                        let pitch_factor = 1.0 + (cfg.tts.pitch_hz as f32 * 0.004);
+                        (rate_factor * pitch_factor).clamp(0.6, 1.4)
+                    } else {
+                        1.0
+                    };
                     if let Ok(mut r) = state_net.routing.write() {
                         r.tts = StageStatus::Done;
                     }
@@ -187,16 +189,14 @@ fn main() -> eframe::Result<()> {
                     if let Ok(mut m) = state_net.status_message.write() {
                         *m = "Готов".to_string();
                     }
-                    let _ = play_tx.send(mp3).await;
+                    let _ = play_tx.send((mp3, speed)).await;
                 }
                 Err(e) => {
                     let err_msg = format!("TTS: {}", e);
                     if let Ok(mut m) = state_net.status_message.write() {
                         *m = err_msg.clone();
                     }
-                    if let Ok(mut sub) = state_net.subtitle_text.write() {
-                        *sub = err_msg;
-                    }
+
                     state_net.finish_failed_item();
                 }
             }

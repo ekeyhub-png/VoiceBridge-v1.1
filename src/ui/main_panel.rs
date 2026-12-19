@@ -191,15 +191,18 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                                             *m = format!("Edge TTS OK ({})", voice);
                                         }
                                         let _ = std::thread::spawn(move || {
-                                            let _ = play_mp3_to_device(mp3, None, st);
+                                            let _ = play_mp3_to_device(mp3, None, st, 1.0);
                                         });
                                     }
                                     Ok((mp3, Some(edge_err))) => {
+                                        let rate_factor = 1.0 + (rate as f32 / 100.0);
+                                        let pitch_factor = 1.0 + (pitch as f32 * 0.004);
+                                        let speed = (rate_factor * pitch_factor).clamp(0.6, 1.4);
                                         if let Ok(mut m) = st.status_message.write() {
-                                            *m = format!("TTS: Edge отпал ({}) -> Google", edge_err);
+                                            *m = format!("Google TTS (x{:.2}) | Edge: {}", speed, edge_err);
                                         }
                                         let _ = std::thread::spawn(move || {
-                                            let _ = play_mp3_to_device(mp3, None, st);
+                                            let _ = play_mp3_to_device(mp3, None, st, speed);
                                         });
                                     }
                                     Err(e) => {
@@ -214,7 +217,7 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
 
                     ui.horizontal(|ui| {
                         ui.label("Скорость:");
-                        if ui.add(egui::Slider::new(&mut cfg.tts.rate_percent, -25..=25).suffix("%")).changed() {
+                        if ui.add(egui::Slider::new(&mut cfg.tts.rate_percent, -35..=25).suffix("%")).changed() {
                             cfg_changed = true;
                         }
                     });
