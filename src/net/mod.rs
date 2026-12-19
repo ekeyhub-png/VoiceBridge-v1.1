@@ -55,14 +55,22 @@ fn get_windows_system_proxy() -> Option<String> {
     None
 }
 
+fn get_active_proxy(cfg: &AppConfig) -> Option<String> {
+    if cfg.use_proxy && !cfg.proxy.trim().is_empty() {
+        return Some(cfg.proxy.trim().to_string());
+    }
+    if let Ok(p) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("HTTP_PROXY")) {
+        if !p.trim().is_empty() {
+            return Some(p.trim().to_string());
+        }
+    }
+    get_windows_system_proxy()
+}
+
 pub fn build_http_client(cfg: &AppConfig) -> Result<Client> {
     let mut builder = Client::builder().timeout(std::time::Duration::from_secs(10));
-    if cfg.use_proxy && !cfg.proxy.trim().is_empty() {
-        builder = builder.proxy(reqwest::Proxy::all(cfg.proxy.trim())?);
-    } else if std::env::var("HTTPS_PROXY").is_err() && std::env::var("HTTP_PROXY").is_err() {
-        if let Some(sys_proxy) = get_windows_system_proxy() {
-            builder = builder.proxy(reqwest::Proxy::all(&sys_proxy)?);
-        }
+    if let Some(proxy_url) = get_active_proxy(cfg) {
+        builder = builder.proxy(reqwest::Proxy::all(&proxy_url)?);
     }
     Ok(builder.build()?)
 }
@@ -212,9 +220,7 @@ No markdown fences, no extra text."#,
             }
             Ok(resp) => {
                 let status = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                let short: String = txt.chars().take(90).collect();
-                errs.push(format!("{} ({}): {}", model_id, status, short));
+                errs.push(format!("{} ({})", model_id, status.as_u16()));
             }
             Err(e) => {
                 let clean_e = e.to_string().split("?key=").next().unwrap_or("network error").to_string();
@@ -469,6 +475,7 @@ fn generate_sec_ms_gec() -> String {
 }
 
 /// 3. Microsoft Edge TTS (WebSocket с Sec-MS-GEC) + автоматический фоллбэк на Google TTS
+/// 3. Microsoft Edge TTS (WebSocket через прокси Happ + Sec-MS-GEC) + фоллбэк на Google TTS
 pub async fn synthesize_edge_tts(
     cfg: &AppConfig,
     text: &str,
@@ -476,10 +483,10 @@ pub async fn synthesize_edge_tts(
     pitch_hz: i32,
     rate_percent: i32,
 ) -> Result<Vec<u8>> {
-    match synthesize_edge_tts_ws(text, voice, pitch_hz, rate_percent).await {
+    match synthesize_edge_tts_ws(cfg, text, voice, pitch_hz, rate_percent).await {
         Ok(mp3) => Ok(mp3),
         Err(edge_err) => {
-            // Если Edge TTS вернул 403 или оборвался — подхватываем через Google Translate TTS (через прокси Happ)
+            // Если Edge TTS всё же не прошёл — подхватываем через Google Translate TTS (один женский голос, без pitch)
             match synthesize_google_tts(cfg, text).await {
                 Ok(mp3) => Ok(mp3),
                 Err(g_err) => Err(anyhow!("Edge: {} | Fallback: {}", edge_err, g_err)),
@@ -488,13 +495,65 @@ pub async fn synthesize_edge_tts(
     }
 }
 
+async fn connect_ws_with_proxy(
+    cfg: &AppConfig,
+    request: tokio_tungstenite::tungstenite::http::Request<()>,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    if let Some(proxy_url) = get_active_proxy(cfg) {
+        let lower = proxy_url.to_lowercase();
+        if lower.starts_with("http://") || !lower.contains("://") {
+            let host_port = proxy_url
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .trim_end_matches('/');
+            if let Ok(mut tcp) = TcpStream::connect(host_port).await {
+                let connect_req = "CONNECT speech.platform.bing.com:443 HTTP/1.1
+Host: speech.platform.bing.com:443
+Proxy-Connection: Keep-Alive
+
+";
+                if tcp.write_all(connect_req.as_bytes()).await.is_ok() {
+                    let mut resp_buf = Vec::with_capacity(256);
+                    let mut byte = [0u8; 1];
+                    while resp_buf.len() < 2048 {
+                        match tcp.read_exact(&mut byte).await {
+                            Ok(_) => {
+                                resp_buf.push(byte[0]);
+                                if resp_buf.ends_with(b"
+
+") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let resp_str = String::from_utf8_lossy(&resp_buf);
+                    if resp_str.contains(" 200 ") {
+                        let (ws, _) = tokio_tungstenite::client_async_tls(request, tcp).await?;
+                        return Ok(ws);
+                    }
+                }
+            }
+        }
+    }
+
+    let (ws, _) = tokio_tungstenite::connect_async(request).await?;
+    Ok(ws)
+}
+
 async fn synthesize_edge_tts_ws(
+    cfg: &AppConfig,
     text: &str,
     voice: &str,
     pitch_hz: i32,
     rate_percent: i32,
 ) -> Result<Vec<u8>> {
     let conn_id = Uuid::new_v4().simple().to_string();
+    let muid = Uuid::new_v4().simple().to_string().to_uppercase();
     let sec_ms_gec = generate_sec_ms_gec();
     let url = format!(
         "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1\
@@ -513,10 +572,11 @@ async fn synthesize_edge_tts_ws(
         "Origin",
         "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold".parse()?,
     );
+    headers.insert("Cookie", format!("muid={};", muid).parse()?);
     headers.insert("Pragma", "no-cache".parse()?);
     headers.insert("Cache-Control", "no-cache".parse()?);
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
+    let mut ws = connect_ws_with_proxy(cfg, request).await?;
     let req_id = Uuid::new_v4().simple().to_string();
     let timestamp = chrono::Utc::now().to_rfc2822();
 
