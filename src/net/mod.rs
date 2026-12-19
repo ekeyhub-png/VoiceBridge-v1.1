@@ -483,7 +483,14 @@ pub async fn synthesize_edge_tts(
     pitch_hz: i32,
     rate_percent: i32,
 ) -> Result<Vec<u8>> {
-    match synthesize_edge_tts_ws(cfg, text, voice, pitch_hz, rate_percent).await {
+    let ws_res = tokio::time::timeout(
+        std::time::Duration::from_secs(7),
+        synthesize_edge_tts_ws(cfg, text, voice, pitch_hz, rate_percent),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("Edge TTS timeout")));
+
+    match ws_res {
         Ok(mp3) => Ok(mp3),
         Err(edge_err) => {
             // Если Edge TTS всё же не прошёл — подхватываем через Google Translate TTS (один женский голос, без pitch)
@@ -501,6 +508,7 @@ async fn connect_ws_with_proxy(
 ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio::time::{timeout, Duration};
 
     if let Some(proxy_url) = get_active_proxy(cfg) {
         let lower = proxy_url.to_lowercase();
@@ -509,39 +517,44 @@ async fn connect_ws_with_proxy(
                 .trim_start_matches("http://")
                 .trim_start_matches("https://")
                 .trim_end_matches('/');
-            if let Ok(mut tcp) = TcpStream::connect(host_port).await {
-                let connect_req = "CONNECT speech.platform.bing.com:443 HTTP/1.1
-Host: speech.platform.bing.com:443
-Proxy-Connection: Keep-Alive
-
-";
-                if tcp.write_all(connect_req.as_bytes()).await.is_ok() {
+            if let Ok(Ok(mut tcp)) = timeout(Duration::from_secs(3), TcpStream::connect(host_port)).await {
+                let connect_req = "CONNECT speech.platform.bing.com:443 HTTP/1.1\r\nHost: speech.platform.bing.com:443\r\nProxy-Connection: Keep-Alive\r\n\r\n";
+                if timeout(Duration::from_secs(3), tcp.write_all(connect_req.as_bytes())).await.is_ok() {
                     let mut resp_buf = Vec::with_capacity(256);
                     let mut byte = [0u8; 1];
-                    while resp_buf.len() < 2048 {
-                        match tcp.read_exact(&mut byte).await {
-                            Ok(_) => {
-                                resp_buf.push(byte[0]);
-                                if resp_buf.ends_with(b"
-
-") {
-                                    break;
+                    let _ = timeout(Duration::from_secs(3), async {
+                        while resp_buf.len() < 2048 {
+                            match tcp.read_exact(&mut byte).await {
+                                Ok(_) => {
+                                    resp_buf.push(byte[0]);
+                                    if resp_buf.ends_with(b"\r\n\r\n") {
+                                        break;
+                                    }
                                 }
+                                Err(_) => break,
                             }
-                            Err(_) => break,
                         }
-                    }
+                    })
+                    .await;
                     let resp_str = String::from_utf8_lossy(&resp_buf);
                     if resp_str.contains(" 200 ") {
-                        let (ws, _) = tokio_tungstenite::client_async_tls(request, tcp).await?;
-                        return Ok(ws);
+                        if let Ok(Ok((ws, _))) = timeout(
+                            Duration::from_secs(4),
+                            tokio_tungstenite::client_async_tls(request.clone(), tcp),
+                        )
+                        .await
+                        {
+                            return Ok(ws);
+                        }
                     }
                 }
             }
         }
     }
 
-    let (ws, _) = tokio_tungstenite::connect_async(request).await?;
+    let (ws, _) = timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(request))
+        .await
+        .map_err(|_| anyhow!("Edge TTS WS timeout"))??;
     Ok(ws)
 }
 
