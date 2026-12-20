@@ -242,6 +242,10 @@ fn main() -> eframe::Result<()> {
     });
 
     let options = eframe::NativeOptions {
+        // Отрисовка и так ограничена request_repaint_after(60ms) (~16 fps).
+        // При vsync=true драйвер Intel крутит busy-wait в SwapBuffers на каждом окне,
+        // что даёт ~100% одного ядра в простое; SwapInterval::DontWait убирает этот спин.
+        vsync: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("VoiceBridge v1.34")
             .with_icon(app_icon)
