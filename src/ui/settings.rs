@@ -207,7 +207,15 @@ fn render_audio_keys_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
         ui.add(egui::Slider::new(&mut cfg.audio.queue_limit, 1..=8).text("Лимит очереди (1–8)"));
         ui.add(egui::Slider::new(&mut cfg.audio.vad_pause_ms, 150..=3000).text("Пауза тишины (VAD, мс)"));
         ui.add(egui::Slider::new(&mut cfg.audio.vad_threshold, 0.005..=0.15).text("Порог микрофона (VAD)"));
-        ui.label(egui::RichText::new("Фон окна субтитров: сплошной серый (без прозрачности)").color(egui::Color32::from_rgb(170, 178, 190)));
+        ui.add(
+            egui::Slider::new(&mut cfg.subtitles.bg_opacity, 0.15..=1.0)
+                .text("Непрозрачность фона субтитров (0.15 — почти прозрачный, 1.0 — сплошной)"),
+        );
+        ui.label(
+            egui::RichText::new("Шапка окна субтитров с кнопками всегда непрозрачная")
+                .small()
+                .color(egui::Color32::from_rgb(170, 178, 190)),
+        );
 
         ui.separator();
         ui.label(egui::RichText::new("Субтитры собеседника (Loopback)").strong());

@@ -23,6 +23,8 @@ pub struct VoiceBridgeApp {
     pub editing_preset_idx: Option<usize>,
     pub draft_preset_name: String,
     pub draft_preset_prompt: String,
+    /// Позиция/размер окна субтитров применены из конфига только на первом кадре
+    pub subtitles_viewport_ready: bool,
 }
 
 impl VoiceBridgeApp {
@@ -37,6 +39,7 @@ impl VoiceBridgeApp {
             editing_preset_idx: None,
             draft_preset_name: String::new(),
             draft_preset_prompt: String::new(),
+            subtitles_viewport_ready: false,
         }
     }
 }
@@ -59,6 +62,9 @@ impl eframe::App for VoiceBridgeApp {
             .unwrap_or(true);
         if show_subs {
             subtitles::render_subtitles_viewport(self, ctx);
+        } else {
+            // При следующем включении субтитров заново применить сохранённые позицию/размер
+            self.subtitles_viewport_ready = false;
         }
 
         // 3. Окно настроек (4 вкладки, включая Помощь)

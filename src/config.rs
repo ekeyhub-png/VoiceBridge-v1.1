@@ -1,8 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 
 pub const CONFIG_PATH: &str = "config.toml";
+
+/// Путь к config.toml рядом с исполняемым файлом: не зависит от рабочей директории
+/// (при запуске из ярлыка / Пуска / автозагрузки CWD может быть другим).
+pub fn config_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(CONFIG_PATH)))
+        .unwrap_or_else(|| PathBuf::from(CONFIG_PATH))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,18 +225,29 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn load_with_warning() -> (Self, Option<String>) {
-        if Path::new(CONFIG_PATH).exists() {
-            match fs::read_to_string(CONFIG_PATH) {
+        let path = config_path();
+        // Миграция: конфига рядом с exe ещё нет, но он лежит в текущей рабочей директории — забрать его.
+        if !path.exists() {
+            if let Ok(cwd) = std::env::current_dir() {
+                let legacy = cwd.join(CONFIG_PATH);
+                if legacy != path && legacy.exists() {
+                    let _ = fs::copy(&legacy, &path);
+                }
+            }
+        }
+        if path.exists() {
+            match fs::read_to_string(&path) {
                 Ok(text) => match toml::from_str::<AppConfig>(&text) {
                     Ok(cfg) => return (cfg, None),
                     Err(e) => {
-                        let backup = format!("{}.bak", CONFIG_PATH);
-                        let _ = fs::copy(CONFIG_PATH, &backup);
+                        let backup = path.with_extension("toml.bak");
+                        let _ = fs::copy(&path, &backup);
                         return (
                             Self::default(),
                             Some(format!(
                                 "config.toml не прочитан ({}) — копия сохранена в {}",
-                                e, backup
+                                e,
+                                backup.display()
                             )),
                         );
                     }
@@ -235,7 +255,7 @@ impl AppConfig {
                 Err(e) => {
                     return (
                         Self::default(),
-                        Some(format!("Не удалось прочитать config.toml: {}", e)),
+                        Some(format!("Не удалось прочитать {}: {}", path.display(), e)),
                     );
                 }
             }
@@ -250,8 +270,16 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        let path = config_path();
         let text = toml::to_string_pretty(self)?;
-        fs::write(CONFIG_PATH, text)?;
+        let tmp = path.with_extension("toml.tmp");
+        // Атомарная запись: сначала во временный файл, затем подмена.
+        fs::write(&tmp, &text)?;
+        if fs::rename(&tmp, &path).is_err() {
+            // Если подмена не удалась (файл занят и т.п.) — прямая запись, временный файл убрать.
+            let _ = fs::remove_file(&tmp);
+            fs::write(&path, &text)?;
+        }
         Ok(())
     }
 

@@ -1,7 +1,14 @@
-use crate::state::StageStatus;
+use crate::state::{SharedState, StageStatus};
 use crate::ui::VoiceBridgeApp;
 use eframe::egui;
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static LAST_GEOM_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
+
+const GEOM_EPS: f32 = 0.5;
+const GEOM_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 fn status_color(s: StageStatus) -> egui::Color32 {
     match s {
@@ -11,8 +18,53 @@ fn status_color(s: StageStatus) -> egui::Color32 {
     }
 }
 
+fn same_f32(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() <= GEOM_EPS && (a[1] - b[1]).abs() <= GEOM_EPS
+}
+
+/// Сохраняет фактическую позицию/размер окна субтитров в config.toml.
+/// Вызывается с дебаунсом, чтобы не писать на диск на каждый кадр перетаскивания.
+fn save_geometry_if_changed(state: &SharedState, pos: [f32; 2], size: [f32; 2]) {
+    // Свёрнутое/минимизированное окно может отдавать нулевой размер — не затираем сохранённый.
+    if size[0] < 50.0 || size[1] < 30.0 {
+        return;
+    }
+    let changed = state
+        .config
+        .read()
+        .map(|c| !same_f32(c.subtitles.pos, pos) || !same_f32(c.subtitles.size, size))
+        .unwrap_or(false);
+    if !changed {
+        return;
+    }
+    let Ok(mut last) = LAST_GEOM_SAVE.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    if let Some(t) = *last {
+        if now.duration_since(t) < GEOM_SAVE_DEBOUNCE {
+            return;
+        }
+    }
+    *last = Some(now);
+    drop(last);
+
+    let snapshot = {
+        let Ok(mut cfg) = state.config.write() else {
+            return;
+        };
+        if same_f32(cfg.subtitles.pos, pos) && same_f32(cfg.subtitles.size, size) {
+            return;
+        }
+        cfg.subtitles.pos = pos;
+        cfg.subtitles.size = size;
+        cfg.clone()
+    };
+    let _ = snapshot.save();
+}
+
 pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
-    let (pos, size, locked, _opacity, font_size, max_lines) = app
+    let (pos, size, locked, opacity, font_size, max_lines) = app
         .state
         .config
         .read()
@@ -28,16 +80,20 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
         })
         .unwrap_or(([420.0, 780.0], [680.0, 220.0], false, 0.45, 24.0, 5));
 
-    let builder = egui::ViewportBuilder::default()
+    // Позицию/размер из конфига применяем только при создании окна,
+    // дальше окно остаётся там, куда его перетащил/растянул пользователь.
+    let first_frame = !app.subtitles_viewport_ready;
+    let mut builder = egui::ViewportBuilder::default()
         .with_title("VoiceBridge Subtitles")
         .with_decorations(false)
-        .with_transparent(false)
+        .with_transparent(true)
         .with_always_on_top()
         .with_resizable(!locked)
         .with_mouse_passthrough(locked)
-        .with_min_inner_size([360.0, 90.0])
-        .with_position(pos)
-        .with_inner_size(size);
+        .with_min_inner_size([360.0, 90.0]);
+    if first_frame {
+        builder = builder.with_position(pos).with_inner_size(size);
+    }
 
     let state = app.state.clone();
 
@@ -48,20 +104,28 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(!locked));
 
-            // Сплошной серый фон без прозрачности и без цвет-ключа
-            let bg = egui::Color32::from_rgb(56, 60, 68);
+            // Шапка с кнопками всегда сплошная; прозрачность (bg_opacity) применяется
+            // только к фону текстовой области субтитров, сам текст непрозрачный.
+            let header_bg = egui::Color32::from_rgb(56, 60, 68);
+            let alpha = (opacity.clamp(0.1, 1.0) * 255.0).round() as u8;
+            let text_bg = egui::Color32::from_rgba_unmultiplied(56, 60, 68, alpha);
+            let border = egui::Color32::from_rgb(100, 106, 118);
 
             let frame = egui::Frame::none()
-                .fill(bg)
-                .rounding(0.0)
-                .inner_margin(10.0)
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    egui::Color32::from_rgb(100, 106, 118),
-                ));
+                .fill(egui::Color32::TRANSPARENT)
+                .stroke(egui::Stroke::new(1.0_f32, border));
 
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                let header_resp = ui.horizontal(|ui| {
+                let header_resp = egui::Frame::none()
+                    .fill(header_bg)
+                    .inner_margin(egui::Margin {
+                        left: 8.0,
+                        right: 8.0,
+                        top: 6.0,
+                        bottom: 6.0,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
                     let routing = state.routing.read().map(|r| r.clone()).unwrap_or_default();
                     let q_count = state.queue_count.load(Ordering::SeqCst);
 
@@ -278,15 +342,15 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                             stroke,
                         );
                     });
-                });
+                        })
+                    })
+                    .inner;
 
                 if !locked && header_resp.response.interact(egui::Sense::drag()).dragged() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
 
-                ui.add_space(6.0);
-
-                // --- ТЕКСТ СУБТИТРОВ (ДО 5 ПРЕДЛОЖЕНИЙ, ОТСТУП 10 PX, СЕРЫЙ ФОН) ---
+                // --- ТЕКСТ СУБТИТРОВ (ДО 5 ПРЕДЛОЖЕНИЙ, ФОН С ПРОЗРАЧНОСТЬЮ bg_opacity) ---
                 let lines: Vec<String> = state
                     .subtitle_lines
                     .read()
@@ -297,8 +361,10 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     .unwrap_or_default();
 
                 egui::Frame::none()
+                    .fill(text_bg)
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
                         egui::ScrollArea::vertical()
                             .id_salt("subtitle_lines_scroll")
                             .auto_shrink([false, false])
@@ -368,6 +434,24 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     }
                 }
             });
+
+            // Сохраняем фактическую геометрию окна (перетаскивание/изменение размера).
+            // На первом кадре пропускаем: ViewportInfo мог ещё не отразить применённую позицию.
+            if !first_frame {
+                let (outer, inner) = ctx.input(|i| {
+                    let vp = i.viewport();
+                    (vp.outer_rect, vp.inner_rect)
+                });
+                if let Some(inner) = inner {
+                    let pos = outer
+                        .map(|r| [r.min.x, r.min.y])
+                        .unwrap_or([inner.min.x, inner.min.y]);
+                    let size = [inner.width(), inner.height()];
+                    save_geometry_if_changed(&state, pos, size);
+                }
+            }
         },
     );
+
+    app.subtitles_viewport_ready = true;
 }
