@@ -109,23 +109,29 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = egui::Color32::from_rgb(34, 139, 87);
     ctx.set_visuals(visuals);
 
-    // Крупный читаемый шрифт интерфейса
+    // Размеры шрифта интерфейса как в Word (1 pt Word ≈ 1.33 px):
+    // выбран размер Word 8 pt → Body ≈ 11 px. Текста субтитров не касается —
+    // там размер задаётся отдельно в subtitles.font_size.
     let mut style = (*ctx.style()).clone();
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(12.5, egui::FontFamily::Proportional),
+        egui::FontId::new(9.5, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+        egui::FontId::new(11.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(14.0, egui::FontFamily::Proportional),
+        egui::FontId::new(10.5, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        egui::FontId::new(16.5, egui::FontFamily::Proportional),
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::new(10.5, egui::FontFamily::Monospace),
     );
     ctx.set_style(style);
 }

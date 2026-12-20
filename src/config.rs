@@ -107,7 +107,6 @@ pub struct TtsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleConfig {
     pub enabled: bool,
-    pub locked: bool,
     pub font_size: f32,
     pub bg_opacity: f32,
     #[serde(default = "default_subtitle_max_lines")]
@@ -188,7 +187,6 @@ impl Default for AppConfig {
             },
             subtitles: SubtitleConfig {
                 enabled: true,
-                locked: false,
                 font_size: 24.0,
                 bg_opacity: 0.45,
                 max_lines: default_subtitle_max_lines(),

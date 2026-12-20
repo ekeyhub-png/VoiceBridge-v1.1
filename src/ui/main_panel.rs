@@ -421,11 +421,6 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                         if ui.checkbox(&mut cfg.subtitles.enabled, "Субтитры (EN → RU)").changed() {
                             cfg_changed = true;
                         }
-                        let lock_txt = if cfg.subtitles.locked { "Разблокировать окно" } else { "Закрепить окно" };
-                        if ui.button(lock_txt).clicked() {
-                            cfg.subtitles.locked = !cfg.subtitles.locked;
-                            cfg_changed = true;
-                        }
                     });
                     ui.add_space(4.0);
                     let loop_label = if cfg.audio.loopback_device.is_empty() {
