@@ -19,7 +19,32 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          RUST_BACKTRACE: "1"
         run: cargo build --release
+
+      - name: Show ort-sys diagnostics on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $brs = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src" -Recurse -Filter "build.rs" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*ort-sys-2.0.0-rc.10*" } | Select-Object -First 1
+          if ($brs) {
+            Write-Host "=== $($brs.FullName) (lines 95-155) ==="
+            $lines = Get-Content $brs.FullName
+            $end = [Math]::Min(155, $lines.Count)
+            for ($i = 94; $i -lt $end; $i++) {
+              Write-Host ("{0,4}: {1}" -f ($i + 1), $lines[$i])
+            }
+          } else {
+            Write-Host "ort-sys build.rs not found"
+          }
+          Write-Host "=== target\release\build ==="
+          Get-ChildItem "target\release\build" -Depth 2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          Write-Host "=== ort.pyke.io cache ==="
+          Get-ChildItem "$env:LOCALAPPDATA\ort.pyke.io" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          Get-ChildItem "$env:USERPROFILE\.cache\ort.pyke.io" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
 
       - name: Prepare release package
         shell: pwsh
