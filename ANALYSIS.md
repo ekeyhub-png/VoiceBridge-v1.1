@@ -31,6 +31,13 @@
 - [ ] После сборки из Actions и запуска замерить CPU в простое: ожидается единицы процентов вместо ~100% (`Get-Process VoiceBridge | % TotalProcessorTime` за 5–10 с или диспетчер задач).
 - [ ] Проверить, что интерфейс и окно субтитров обновляются с прежней плавностью (уровни, статусы, счётчик очереди), перетаскивание окна субтитров и изменение размера работают.
 
+**Уточнение после замера сборки с `vsync: false`:** один `vsync: false` проблему не решил — CPU остался 112–116%. Измерения по окнам:
+- субтитры выключены (только главное окно) → **5.5% CPU**;
+- субтитры включены → **112%** (главный поток 83% + поток драйвера Intel 28%).
+
+Причина — бесконечный цикл перерисовки immediate-viewport окна субтитров: в `render_subtitles_viewport` каждый кадр вызывались `ctx.send_viewport_cmd(MousePassthrough(locked))` и `Resizable(!locked)`. Это дёргает `set_cursor_hittest`/`set_resizable` у окна → Windows шлёт событие изменения окна → immediate viewport при `RedrawRequested` возвращает `RepaintNext(parent)` (eframe glow_integration) → родитель перерисовывается немедленно → снова команды → цикл на максимальной частоте. При `vsync: true` цикл ограничивался 60 Гц (драйвер Intel крутил busy-wait в `SwapBuffers`), при `vsync: false` разогнался без ограничения.
+**Фикс:** удалены покадровые `send_viewport_cmd(MousePassthrough)` и `send_viewport_cmd(Resizable)`; свойства уже заданы в `ViewportBuilder` (`with_resizable(!locked)`, `with_mouse_passthrough(locked)`), а eframe применяет их только при изменении (`ViewportBuilder::patch`). `vsync: false` оставлен (полезен сам по себе). Ожидается CPU ~5–10% при включённых субтитрах.
+
 Проверка после каждой правки: `cargo build --release` (локально или Actions), затем живой прогон: фраза «микрофон → VB-Cable», субтитры собеседника, «Тест» голоса, «Сброс», «Прямой микрофон».
 
 ### Волна 2 — конфиг и субтитры
