@@ -6,10 +6,10 @@ mod net;
 mod state;
 mod ui;
 
-use crate::audio::{encode_ogg_vorbis_normalized, list_audio_devices, play_mp3_to_device, spawn_loopback_listener, spawn_mic_listener, spawn_passthrough_output};
+use crate::audio::{encode_ogg_vorbis_normalized, list_audio_devices, spawn_loopback_listener, spawn_mic_listener, spawn_passthrough_output, spawn_player};
 use crate::config::AppConfig;
 use crate::net::{synthesize_edge_tts_with_diag, transcribe_audio, translate_audio_gemini_direct, translate_incoming_audio_gemini, translate_with_router};
-use crate::state::{RoutingState, SharedState, StageStatus};
+use crate::state::{SharedState, StageStatus};
 use crate::ui::VoiceBridgeApp;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -42,7 +42,7 @@ fn main() -> eframe::Result<()> {
 
     // Канал захвата фраз с микрофона -> конвейер обработки -> строгая FIFO очередь вывода
     let (phrase_tx, mut phrase_rx) = mpsc::channel::<(u32, Vec<f32>)>(8);
-    let (play_tx, mut play_rx) = mpsc::channel::<(Vec<u8>, f32)>(8);
+    let (play_tx, play_rx) = mpsc::channel::<(Vec<u8>, f32)>(8);
 
     let (pass_tx, pass_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<f32>)>(16);
     spawn_passthrough_output(state.clone(), pass_rx);
@@ -94,48 +94,8 @@ fn main() -> eframe::Result<()> {
         }
     });
 
-    // Воркер воспроизведения (строгая FIFO-очередь в VB-Cable)
-    let state_play = state.clone();
-    rt.spawn(async move {
-        while let Some((mp3_bytes, speed)) = play_rx.recv().await {
-            if state_play.reset_signal.load(Ordering::SeqCst) {
-                state_play.finish_failed_item();
-                continue;
-            }
-            if let Ok(mut r) = state_play.routing.write() {
-                r.send = StageStatus::Active;
-            }
-            let out_dev = state_play
-                .config
-                .read()
-                .map(|c| c.audio.output_device.clone())
-                .unwrap_or_default();
-            let st_clone = state_play.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = play_mp3_to_device(mp3_bytes, Some(&out_dev), st_clone, speed);
-            })
-            .await;
-
-            if let Ok(mut r) = state_play.routing.write() {
-                r.send = StageStatus::Done;
-            }
-            let prev = state_play.queue_count.load(Ordering::SeqCst);
-            if prev > 0 {
-                state_play.queue_count.fetch_sub(1, Ordering::SeqCst);
-            }
-
-            // Через 1.5 сек возвращаем статусы в жёлтый (если очередь пуста)
-            let st_idle = state_play.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                if st_idle.queue_count.load(Ordering::SeqCst) == 0 {
-                    if let Ok(mut r) = st_idle.routing.write() {
-                        *r = RoutingState::default();
-                    }
-                }
-            });
-        }
-    });
+    // Воркер воспроизведения (строгая FIFO-очередь в VB-Cable, постоянный аудиовыход)
+    spawn_player(state.clone(), play_rx);
 
     // Воркер сетевого конвейера (STT -> LLM -> Edge TTS)
     let state_net = state.clone();

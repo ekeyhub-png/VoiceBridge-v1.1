@@ -1,4 +1,4 @@
-use crate::state::SharedState;
+use crate::state::{RoutingState, SharedState, StageStatus};
 use anyhow::Result;
 use rodio::buffer::SamplesBuffer;
 use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -40,31 +40,84 @@ fn find_output_device(target_device_name: Option<&str>) -> Result<rodio::cpal::D
     Ok(device)
 }
 
-/// Проигрывание MP3-байтов в указанное устройство вывода (или дефолтное, если имя пустое)
-/// playback_speed: 1.0 = нормально, 0.85 = на 15% медленнее и чуть ниже по тону
-pub fn play_mp3_to_device(
-    mp3_bytes: Vec<u8>,
-    target_device_name: Option<&str>,
-    state: Arc<SharedState>,
-    playback_speed: f32,
-) -> Result<()> {
-    let device = find_output_device(target_device_name)?;
-    let (_stream, stream_handle) = rodio::OutputStream::try_from_device(&device)?;
-    let sink = rodio::Sink::try_new(&stream_handle)?;
-    sink.set_speed(playback_speed.clamp(0.5, 1.5));
-    let source = rodio::Decoder::new(Cursor::new(mp3_bytes))?;
-    sink.append(source);
+/// Фоновый поток воспроизведения очереди фраз в выбранное устройство вывода (VB-Cable).
+/// Аудиовыход (`OutputStream`) открывается один раз и переоткрывается только при смене устройства,
+/// а не на каждую фразу — без лишних щелчков и задержки на инициализацию.
+pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::Receiver<(Vec<u8>, f32)>) {
+    std::thread::spawn(move || {
+        let mut output: Option<(rodio::OutputStream, rodio::OutputStreamHandle, String)> = None;
 
-    while !sink.empty() {
-        if state.reset_signal.load(Ordering::SeqCst)
-            || state.passthrough_active.load(Ordering::SeqCst)
-        {
-            sink.stop();
-            break;
+        while let Some((mp3_bytes, speed)) = rx.blocking_recv() {
+            if state.reset_signal.load(Ordering::SeqCst) {
+                state.finish_failed_item();
+                continue;
+            }
+            if let Ok(mut r) = state.routing.write() {
+                r.send = StageStatus::Active;
+            }
+
+            let out_dev = state
+                .config
+                .read()
+                .map(|c| c.audio.output_device.clone())
+                .unwrap_or_default();
+
+            let need_reopen = match &output {
+                Some((_, _, dev_name)) => dev_name != &out_dev,
+                None => true,
+            };
+            if need_reopen {
+                output = None;
+                match find_output_device(Some(&out_dev))
+                    .and_then(|dev| Ok(rodio::OutputStream::try_from_device(&dev)?))
+                {
+                    Ok((stream, handle)) => output = Some((stream, handle, out_dev)),
+                    Err(e) => tracing::error!("Не открылось устройство вывода '{}': {}", out_dev, e),
+                }
+            }
+
+            if let Some((_, handle, _)) = &output {
+                match rodio::Decoder::new(Cursor::new(mp3_bytes)) {
+                    Ok(source) => match rodio::Sink::try_new(handle) {
+                        Ok(sink) => {
+                            sink.set_speed(speed.clamp(0.5, 1.5));
+                            sink.append(source);
+                            while !sink.empty() {
+                                if state.reset_signal.load(Ordering::SeqCst)
+                                    || state.passthrough_active.load(Ordering::SeqCst)
+                                {
+                                    sink.stop();
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                        }
+                        Err(e) => tracing::error!("Ошибка воспроизведения: {}", e),
+                    },
+                    Err(e) => tracing::error!("Ошибка декодирования MP3: {}", e),
+                }
+            }
+
+            if let Ok(mut r) = state.routing.write() {
+                r.send = StageStatus::Done;
+            }
+            let prev = state.queue_count.load(Ordering::SeqCst);
+            if prev > 0 {
+                state.queue_count.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            // Через 1.5 сек возвращаем статусы в жёлтый (если очередь пуста)
+            let st_idle = state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                if st_idle.queue_count.load(Ordering::SeqCst) == 0 {
+                    if let Ok(mut r) = st_idle.routing.write() {
+                        *r = RoutingState::default();
+                    }
+                }
+            });
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    Ok(())
+    });
 }
 
 

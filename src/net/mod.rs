@@ -6,6 +6,7 @@ use reqwest::Client;
 use serde_json::json;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use std::sync::{OnceLock, RwLock};
 use uuid::Uuid;
 
 #[cfg(windows)]
@@ -67,15 +68,52 @@ fn get_active_proxy(cfg: &AppConfig) -> Option<String> {
     get_windows_system_proxy()
 }
 
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
+const TTS_HTTP_TIMEOUT_SECS: u64 = 10;
+
+/// Переиспользуемый HTTP-клиент: пул соединений и TLS-сессии живут между запросами
+/// (иначе на каждый запрос — новый хендшейк, +100–300 мс к задержке фразы).
+/// Пересоздаётся только при смене активного прокси.
+static HTTP_CLIENT: RwLock<Option<(Option<String>, Client)>> = RwLock::new(None);
+
 pub fn build_http_client(cfg: &AppConfig) -> Result<Client> {
-    let mut builder = Client::builder().timeout(std::time::Duration::from_secs(10));
-    if let Some(proxy_url) = get_active_proxy(cfg) {
-        builder = builder.proxy(reqwest::Proxy::all(&proxy_url)?);
+    let proxy = get_active_proxy(cfg);
+    if let Ok(guard) = HTTP_CLIENT.read() {
+        if let Some((cached_proxy, client)) = guard.as_ref() {
+            if cached_proxy.as_deref() == proxy.as_deref() {
+                return Ok(client.clone());
+            }
+        }
     }
-    Ok(builder.build()?)
+    let mut builder = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS));
+    if let Some(proxy_url) = &proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    }
+    let client = builder.build()?;
+    if let Ok(mut guard) = HTTP_CLIENT.write() {
+        *guard = Some((proxy, client.clone()));
+    }
+    Ok(client)
 }
 
-use std::sync::RwLock;
+/// Единый клиент для локального TTS (всегда напрямую, без прокси).
+fn local_tts_client() -> Result<&'static Client> {
+    static LOCAL_TTS_CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = LOCAL_TTS_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()?;
+    let _ = LOCAL_TTS_CLIENT.set(client);
+    LOCAL_TTS_CLIENT
+        .get()
+        .ok_or_else(|| anyhow!("Не удалось создать HTTP-клиент локального TTS"))
+}
 
 static CACHED_GEMINI_MODELS: RwLock<Vec<(String, Vec<String>)>> = RwLock::new(Vec::new());
 
@@ -516,10 +554,7 @@ async fn synthesize_local_openai_tts(
     rate_percent: i32,
     pitch_hz: i32,
 ) -> Result<Vec<u8>> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()?;
+    let client = local_tts_client()?;
     let speed = (1.0 + (rate_percent as f32 / 100.0)).clamp(0.5, 2.0);
     let body = serde_json::json!({
         "model": "kokoro",
@@ -758,6 +793,7 @@ async fn synthesize_google_tts(cfg: &AppConfig, text: &str) -> Result<Vec<u8>> {
             "User-Agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
         )
+        .timeout(std::time::Duration::from_secs(TTS_HTTP_TIMEOUT_SECS))
         .send()
         .await?;
 
