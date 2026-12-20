@@ -1,4 +1,4 @@
-# VoiceBridge — аудит кода и план работ
+# VoiceBridge — аудит кода и план работ 
 
 Дата: 2026-12-20. Объём: `src/` ≈ 4.5k строк (Rust, `egui 0.29` + `tokio` + `cpal/rodio` + Silero VAD + Gemini/Groq/Edge TTS/Google TTS).
 
