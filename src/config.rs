@@ -44,6 +44,8 @@ pub struct PromptPreset {
 pub struct AudioConfig {
     pub input_device: String,
     pub output_device: String,
+    #[serde(default)]
+    pub loopback_device: String,
     pub vad_mode: bool,
     pub vad_pause_ms: u32,
     pub vad_threshold: f32,
@@ -134,6 +136,7 @@ impl Default for AppConfig {
             audio: AudioConfig {
                 input_device: String::new(),
                 output_device: String::new(),
+                loopback_device: String::new(),
                 vad_mode: true,
                 vad_pause_ms: 2000,
                 vad_threshold: 0.035,

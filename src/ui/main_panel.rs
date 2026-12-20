@@ -60,15 +60,21 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), &status);
             }
 
-            // Индикатор уровня микрофона + быстрый переключатель «Перехват»
+            // Индикаторы уровней: сверху мой микрофон (зелёный), снизу собеседник / системный звук (красный)
             let pass_on = app.state.passthrough_active.load(Ordering::Relaxed);
             let lvl = app.state.mic_level.read().map(|v| *v).unwrap_or(0.0);
-            let bar_color = if pass_on {
-                egui::Color32::from_rgb(239, 68, 68)
-            } else {
-                egui::Color32::from_rgb(52, 211, 153)
-            };
-            ui.add(egui::ProgressBar::new(lvl).desired_height(6.0).fill(bar_color));
+            let loop_lvl = app.state.loopback_level.read().map(|v| *v).unwrap_or(0.0);
+            ui.add(
+                egui::ProgressBar::new(lvl)
+                    .desired_height(6.0)
+                    .fill(egui::Color32::from_rgb(34, 197, 94)),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::ProgressBar::new(loop_lvl)
+                    .desired_height(6.0)
+                    .fill(egui::Color32::from_rgb(239, 68, 68)),
+            );
             ui.add_space(4.0);
             let pass_btn = if pass_on {
                 egui::Button::new(
@@ -298,7 +304,7 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
 
                 ui.add_space(6.0);
 
-                // --- СОБЕСЕДНИК (СУБТИТРЫ) ---
+                // --- СОБЕСЕДНИК (СУБТИТРЫ И ЗАХВАТ СИСТЕМНОГО ЗВУКА) ---
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(egui::RichText::new("СОБЕСЕДНИК").small().strong().color(egui::Color32::GRAY));
                     ui.horizontal(|ui| {
@@ -311,6 +317,41 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                             cfg_changed = true;
                         }
                     });
+                    ui.add_space(4.0);
+                    let loop_label = if cfg.audio.loopback_device.is_empty() {
+                        "Захват (системный звук): По умолчанию".to_string()
+                    } else {
+                        format!("Захват: {}", cfg.audio.loopback_device)
+                    };
+                    egui::ComboBox::from_id_salt("loopback_select")
+                        .width(ui.available_width())
+                        .selected_text(loop_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut cfg.audio.loopback_device,
+                                    String::new(),
+                                    "По умолчанию (системный звук)",
+                                )
+                                .changed()
+                            {
+                                cfg_changed = true;
+                            }
+                            if let Ok(outs) = app.state.output_devices.read() {
+                                for dev in outs.iter() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut cfg.audio.loopback_device,
+                                            dev.clone(),
+                                            dev,
+                                        )
+                                        .changed()
+                                    {
+                                        cfg_changed = true;
+                                    }
+                                }
+                            }
+                        });
                 });
 
                 if cfg_changed {

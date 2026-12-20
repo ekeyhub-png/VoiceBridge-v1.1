@@ -289,15 +289,32 @@ pub fn spawn_mic_listener(
     });
 }
 
-/// Фоновый поток перехвата звука собеседника (WASAPI Loopback с устройства вывода по умолчанию — наушники/колонки).
+/// Фоновый поток перехвата звука собеседника (WASAPI Loopback с выбранного устройства вывода — наушники/колонки).
 /// Работает только когда включены субтитры (cfg.subtitles.enabled == true).
 pub fn spawn_loopback_listener(
     state: Arc<SharedState>,
     incoming_tx: mpsc::Sender<Vec<u8>>,
 ) {
     std::thread::spawn(move || loop {
+        let selected_dev = state
+            .config
+            .read()
+            .map(|c| c.audio.loopback_device.clone())
+            .unwrap_or_default();
+
         let host = rodio::cpal::default_host();
-        let Some(device) = host.default_output_device() else {
+        let device = if selected_dev.is_empty() {
+            host.default_output_device()
+        } else {
+            host.output_devices()
+                .ok()
+                .and_then(|mut devs| {
+                    devs.find(|d| d.name().map(|n| n == selected_dev).unwrap_or(false))
+                })
+                .or_else(|| host.default_output_device())
+        };
+
+        let Some(device) = device else {
             std::thread::sleep(std::time::Duration::from_secs(2));
             continue;
         };
@@ -332,6 +349,9 @@ pub fn spawn_loopback_listener(
                     speaking = false;
                     silence_frames = 0;
                     voiced_frames = 0;
+                    if let Ok(mut lvl) = state_cb.loopback_level.write() {
+                        *lvl = 0.0;
+                    }
                     return;
                 }
 
@@ -344,6 +364,9 @@ pub fn spawn_loopback_listener(
                     mono_chunk.push(s);
                 }
                 let rms = (sum_sq / mono_chunk.len().max(1) as f32).sqrt();
+                if let Ok(mut lvl) = state_cb.loopback_level.write() {
+                    *lvl = (rms * 5.0).min(1.0);
+                }
 
                 let threshold = 0.015_f32;
                 let pause_samples = (sample_rate as usize * 700) / 1000;
@@ -386,9 +409,20 @@ pub fn spawn_loopback_listener(
         if let Ok(stream) = stream {
             let _ = stream.play();
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let current_dev = state
+                    .config
+                    .read()
+                    .map(|c| c.audio.loopback_device.clone())
+                    .unwrap_or_default();
+                if current_dev != selected_dev {
+                    break;
+                }
             }
         } else {
+            if let Ok(mut lvl) = state.loopback_level.write() {
+                *lvl = 0.0;
+            }
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
     });
