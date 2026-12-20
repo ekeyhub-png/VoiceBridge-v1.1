@@ -6,9 +6,9 @@ mod net;
 mod state;
 mod ui;
 
-use crate::audio::{list_audio_devices, play_mp3_to_device, spawn_mic_listener, spawn_passthrough_output};
+use crate::audio::{list_audio_devices, play_mp3_to_device, spawn_loopback_listener, spawn_mic_listener, spawn_passthrough_output};
 use crate::config::AppConfig;
-use crate::net::{synthesize_edge_tts_with_diag, transcribe_audio, translate_audio_gemini_direct, translate_with_router};
+use crate::net::{synthesize_edge_tts_with_diag, transcribe_audio, translate_audio_gemini_direct, translate_incoming_audio_gemini, translate_with_router};
 use crate::state::{RoutingState, SharedState, StageStatus};
 use crate::ui::VoiceBridgeApp;
 use std::sync::atomic::Ordering;
@@ -42,6 +42,30 @@ fn main() -> eframe::Result<()> {
     let (pass_tx, pass_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<f32>)>(16);
     spawn_passthrough_output(state.clone(), pass_rx);
     spawn_mic_listener(state.clone(), phrase_tx, pass_tx);
+
+    // Канал входящего звука собеседника (WASAPI Loopback -> EN->RU субтитры)
+    let (incoming_tx, mut incoming_rx) = mpsc::channel::<Vec<u8>>(4);
+    spawn_loopback_listener(state.clone(), incoming_tx);
+
+    let state_in = state.clone();
+    rt.spawn(async move {
+        while let Some(ogg_bytes) = incoming_rx.recv().await {
+            let cfg = match state_in.config.read() {
+                Ok(c) => c.clone(),
+                Err(_) => continue,
+            };
+            if !cfg.subtitles.enabled {
+                continue;
+            }
+            if let Ok(ru_sub) = translate_incoming_audio_gemini(&cfg, ogg_bytes).await {
+                if !ru_sub.is_empty() {
+                    if let Ok(mut sub) = state_in.subtitle_text.write() {
+                        *sub = ru_sub;
+                    }
+                }
+            }
+        }
+    });
 
     // Воркер воспроизведения (строгая FIFO-очередь в VB-Cable)
     let state_play = state.clone();
@@ -205,7 +229,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VoiceBridge v1.22")
+            .with_title("VoiceBridge v1.24")
             .with_transparent(true)
             .with_inner_size([380.0, 620.0])
             .with_min_inner_size([340.0, 500.0]),

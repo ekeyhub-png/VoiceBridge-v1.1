@@ -288,3 +288,108 @@ pub fn spawn_mic_listener(
         }
     });
 }
+
+/// Фоновый поток перехвата звука собеседника (WASAPI Loopback с устройства вывода по умолчанию — наушники/колонки).
+/// Работает только когда включены субтитры (cfg.subtitles.enabled == true).
+pub fn spawn_loopback_listener(
+    state: Arc<SharedState>,
+    incoming_tx: mpsc::Sender<Vec<u8>>,
+) {
+    std::thread::spawn(move || loop {
+        let host = rodio::cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        };
+
+        let Ok(config) = device.default_output_config() else {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        };
+
+        let sample_rate = config.sample_rate().0;
+        let channels = config.channels() as usize;
+        let state_cb = state.clone();
+        let tx_cb = incoming_tx.clone();
+
+        let mut buffer: Vec<f32> = Vec::new();
+        let mut speaking = false;
+        let mut silence_frames: usize = 0;
+        let mut voiced_frames: usize = 0;
+
+        // На Windows WASAPI вызов build_input_stream на output-устройстве открывает Loopback-захват
+        let stream = device.build_input_stream(
+            &config.into(),
+            move |data: &[f32], _| {
+                let subs_enabled = state_cb
+                    .config
+                    .read()
+                    .map(|c| c.subtitles.enabled)
+                    .unwrap_or(false);
+
+                if !subs_enabled {
+                    buffer.clear();
+                    speaking = false;
+                    silence_frames = 0;
+                    voiced_frames = 0;
+                    return;
+                }
+
+                let ch = channels.max(1);
+                let mut sum_sq = 0.0f32;
+                let mut mono_chunk = Vec::with_capacity(data.len() / ch);
+                for frame in data.chunks(ch) {
+                    let s: f32 = frame.iter().copied().sum::<f32>() / ch as f32;
+                    sum_sq += s * s;
+                    mono_chunk.push(s);
+                }
+                let rms = (sum_sq / mono_chunk.len().max(1) as f32).sqrt();
+
+                let threshold = 0.015_f32;
+                let pause_samples = (sample_rate as usize * 700) / 1000;
+                let min_voiced_samples = (sample_rate as usize * 200) / 1000;
+                let max_phrase_samples = sample_rate as usize * 10;
+
+                if rms >= threshold {
+                    speaking = true;
+                    silence_frames = 0;
+                    voiced_frames += mono_chunk.len();
+                    buffer.extend_from_slice(&mono_chunk);
+                    if buffer.len() >= max_phrase_samples {
+                        if let Ok(ogg) = encode_ogg_vorbis(&buffer, sample_rate) {
+                            let _ = tx_cb.try_send(ogg);
+                        }
+                        buffer.clear();
+                        voiced_frames = 0;
+                        silence_frames = 0;
+                    }
+                } else if speaking {
+                    buffer.extend_from_slice(&mono_chunk);
+                    silence_frames += mono_chunk.len();
+                    if silence_frames >= pause_samples {
+                        speaking = false;
+                        silence_frames = 0;
+                        if voiced_frames >= min_voiced_samples {
+                            if let Ok(ogg) = encode_ogg_vorbis(&buffer, sample_rate) {
+                                let _ = tx_cb.try_send(ogg);
+                            }
+                        }
+                        voiced_frames = 0;
+                        buffer.clear();
+                    }
+                }
+            },
+            |err| tracing::error!("Loopback audio error: {}", err),
+            None,
+        );
+
+        if let Ok(stream) = stream {
+            let _ = stream.play();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    });
+}

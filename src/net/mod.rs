@@ -748,3 +748,76 @@ async fn synthesize_google_tts(cfg: &AppConfig, text: &str) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
+/// Прямой перевод входящей речи собеседника (EN audio -> RU text для субтитров).
+/// Использует отдельный incoming_api_key, если задан, иначе основной ключ Google AI Studio.
+pub async fn translate_incoming_audio_gemini(
+    cfg: &AppConfig,
+    ogg_bytes: Vec<u8>,
+) -> Result<String> {
+    let api_key = if !cfg.incoming_api_key.trim().is_empty() {
+        cfg.incoming_api_key.trim().to_string()
+    } else {
+        cfg.models
+            .iter()
+            .find(|m| m.provider == ProviderKind::Gemini && !m.api_key.trim().is_empty())
+            .map(|m| m.api_key.trim().to_string())
+            .ok_or_else(|| anyhow!("Нет ключа Google AI Studio для субтитров"))?
+    };
+
+    let client = build_http_client(cfg)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&ogg_bytes);
+    let instruction = if cfg.incoming_prompt.trim().is_empty() {
+        AppConfig::default_incoming_prompt()
+    } else {
+        cfg.incoming_prompt.clone()
+    };
+
+    let body = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "text": instruction },
+                { "inline_data": { "mime_type": "audio/ogg", "data": b64 } }
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.3
+        }
+    });
+
+    let candidates = discover_gemini_flash_models(&client, &api_key).await;
+    let mut errs = Vec::new();
+    for model_id in candidates.iter().take(2) {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            model_id, api_key
+        );
+        match client.post(&url).json(&body).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let val: serde_json::Value = resp.json().await?;
+                let raw = val["candidates"][0]["content"]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim();
+                if raw.is_empty() || raw.contains("[NO_SPEECH]") {
+                    return Ok(String::new());
+                }
+                return Ok(raw.to_string());
+            }
+            Ok(resp) => {
+                errs.push(format!("{} ({})", model_id, resp.status().as_u16()));
+            }
+            Err(e) => {
+                let clean_e = e
+                    .to_string()
+                    .split("?key=")
+                    .next()
+                    .unwrap_or("network error")
+                    .to_string();
+                errs.push(format!("{}: {}", model_id, clean_e));
+            }
+        }
+    }
+    Err(anyhow!("{}", errs.join(" | ")))
+}

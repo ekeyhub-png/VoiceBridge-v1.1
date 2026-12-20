@@ -105,6 +105,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub speaker_gender: SpeakerGender,
     pub groq_api_key: String,
+    #[serde(default)]
+    pub incoming_api_key: String,
+    #[serde(default = "AppConfig::default_incoming_prompt")]
+    pub incoming_prompt: String,
     pub audio: AudioConfig,
     pub tts: TtsConfig,
     pub subtitles: SubtitleConfig,
@@ -125,6 +129,8 @@ impl Default for AppConfig {
             active_preset_index: -1,
             speaker_gender: SpeakerGender::Auto,
             groq_api_key: String::new(),
+            incoming_api_key: String::new(),
+            incoming_prompt: Self::default_incoming_prompt(),
             audio: AudioConfig {
                 input_device: String::new(),
                 output_device: String::new(),
@@ -221,6 +227,18 @@ impl AppConfig {
          Translate the user's speech into natural, casual, everyday spoken English.\n\
          Keep the exact tone, emotion, and slang without censoring.\n\
          Output ONLY the translated English text ready for TTS. No quotes, no notes."
+            .to_string()
+    }
+
+    pub fn default_incoming_prompt() -> String {
+        "You are a real-time voice call translator for live subtitles.\n\
+         Listen to the interlocutor's audio (primarily in English) and translate what they say into natural, spoken Russian.\n\
+         Strict rules:\n\
+         1. Output ONLY the Russian translation. No explanations, no quotes, no markdown, no prefixes.\n\
+         2. Preserve the exact tone, slang, emotions, and explicit/informal language if present — never censor or soften.\n\
+         3. Keep phrasing concise and natural so it reads instantly as live subtitles.\n\
+         4. Do not force a specific grammatical gender; follow only what is clear from the speaker's words.\n\
+         5. If the audio contains only silence, background noise, breathing, laughter, clicks, or no actual speech, output strictly: [NO_SPEECH]"
             .to_string()
     }
 }

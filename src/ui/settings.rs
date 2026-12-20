@@ -45,6 +45,10 @@ fn render_models_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
             });
         }
 
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Второй Google AI Studio API Key (опционально — для субтитров собеседника EN → RU):").strong());
+        ui.add(egui::TextEdit::singleline(&mut cfg.incoming_api_key).password(true).hint_text("Если пусто — используется основной ключ").desired_width(f32::INFINITY));
+
         ui.add_space(10.0);
         ui.separator();
         ui.label(egui::RichText::new("Локальный TTS (Kokoro-82M / OpenAI-совместимый):").strong());
@@ -147,7 +151,27 @@ fn render_presets_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
                 }
             }
         }
-    }
+    
+        ui.add_space(10.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Промпт субтитров собеседника (EN → RU):").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Сбросить").clicked() {
+                    cfg.incoming_prompt = crate::config::AppConfig::default_incoming_prompt();
+                    let _ = cfg.save();
+                }
+            });
+        });
+        ui.add(
+            egui::TextEdit::multiline(&mut cfg.incoming_prompt)
+                .desired_rows(5)
+                .desired_width(f32::INFINITY),
+        );
+        if ui.button("💾 Сохранить промпт субтитров").clicked() {
+            let _ = cfg.save();
+        }
+}
 }
 
 fn render_audio_keys_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
