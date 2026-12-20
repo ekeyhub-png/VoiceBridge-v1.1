@@ -48,13 +48,13 @@ fn main() -> eframe::Result<()> {
     spawn_passthrough_output(state.clone(), pass_rx);
     spawn_mic_listener(state.clone(), phrase_tx, pass_tx);
 
-    // Канал входящего звука собеседника (WASAPI Loopback -> EN->RU субтитры)
-    let (incoming_tx, mut incoming_rx) = mpsc::channel::<Vec<u8>>(4);
+    // Канал входящего звука собеседника (WASAPI Loopback + Silero VAD -> EN->RU субтитры)
+    let (incoming_tx, mut incoming_rx) = mpsc::channel::<(u32, Vec<f32>)>(4);
     spawn_loopback_listener(state.clone(), incoming_tx);
 
     let state_in = state.clone();
     rt.spawn(async move {
-        while let Some(ogg_bytes) = incoming_rx.recv().await {
+        while let Some((sample_rate, raw_samples)) = incoming_rx.recv().await {
             let cfg = match state_in.config.read() {
                 Ok(c) => c.clone(),
                 Err(_) => continue,
@@ -62,6 +62,21 @@ fn main() -> eframe::Result<()> {
             if !cfg.subtitles.enabled {
                 continue;
             }
+            let ogg_bytes = match tokio::task::spawn_blocking(move || {
+                encode_ogg_vorbis_normalized(&raw_samples, sample_rate)
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    state_in.set_sub_status(&format!("Ошибка OGG: {}", e));
+                    continue;
+                }
+                Err(e) => {
+                    state_in.set_sub_status(&format!("Ошибка потока OGG: {}", e));
+                    continue;
+                }
+            };
             match translate_incoming_audio_gemini(&cfg, ogg_bytes).await {
                 Ok(ru_sub) => {
                     if !ru_sub.is_empty() {
@@ -262,7 +277,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VoiceBridge v1.31")
+            .with_title("VoiceBridge v1.32")
             .with_transparent(true)
             .with_inner_size([380.0, 740.0])
             .with_min_inner_size([340.0, 640.0]),

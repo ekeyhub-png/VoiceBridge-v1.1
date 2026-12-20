@@ -788,11 +788,262 @@ pub fn spawn_mic_listener(
     });
 }
 
+enum LoopbackMsg {
+    Audio(Vec<f32>),
+    Reset,
+}
+
+struct LoopbackVadWorker {
+    state: Arc<SharedState>,
+    tx: mpsc::Sender<(u32, Vec<f32>)>,
+    sample_rate: u32,
+    silero: Option<VoiceActivityDetector>,
+    resampler: Resampler16k,
+    resamp_buf: VecDeque<f32>,
+    pre_roll: VecDeque<f32>,
+    buffer: Vec<f32>,
+    speaking: bool,
+    silence_windows: usize,
+    voiced_windows: usize,
+    silence_frames: usize,
+    voiced_frames: usize,
+}
+
+impl LoopbackVadWorker {
+    fn new(
+        state: Arc<SharedState>,
+        tx: mpsc::Sender<(u32, Vec<f32>)>,
+        sample_rate: u32,
+    ) -> Self {
+        let silero = match VoiceActivityDetector::builder()
+            .sample_rate(16000)
+            .chunk_size(512usize)
+            .build()
+        {
+            Ok(v) => {
+                state.set_sub_status("Silero VAD V5 активен");
+                Some(v)
+            }
+            Err(e) => {
+                state.set_sub_status(&format!("Silero недоступен ({}), резерв RMS", e));
+                None
+            }
+        };
+
+        Self {
+            state,
+            tx,
+            sample_rate,
+            silero,
+            resampler: Resampler16k::new(sample_rate),
+            resamp_buf: VecDeque::with_capacity(2048),
+            pre_roll: VecDeque::new(),
+            buffer: Vec::new(),
+            speaking: false,
+            silence_windows: 0,
+            voiced_windows: 0,
+            silence_frames: 0,
+            voiced_frames: 0,
+        }
+    }
+
+    fn reset_all(&mut self) {
+        self.pre_roll.clear();
+        self.buffer.clear();
+        self.resamp_buf.clear();
+        self.resampler.reset();
+        self.speaking = false;
+        self.silence_windows = 0;
+        self.voiced_windows = 0;
+        self.silence_frames = 0;
+        self.voiced_frames = 0;
+        if let Some(vad) = self.silero.as_mut() {
+            vad.reset();
+        }
+    }
+
+    fn reset_phrase(&mut self) {
+        self.pre_roll.clear();
+        self.buffer.clear();
+        self.speaking = false;
+        self.silence_windows = 0;
+        self.voiced_windows = 0;
+        self.silence_frames = 0;
+        self.voiced_frames = 0;
+        if let Some(vad) = self.silero.as_mut() {
+            vad.reset();
+        }
+    }
+
+    fn push_pre_roll(&mut self, mono: &[f32], max_len: usize) {
+        self.pre_roll.extend(mono.iter().copied());
+        while self.pre_roll.len() > max_len {
+            self.pre_roll.pop_front();
+        }
+    }
+
+    fn send_phrase(&mut self) {
+        let raw = std::mem::take(&mut self.buffer);
+        let dur_sec = raw.len() as f32 / self.sample_rate.max(1) as f32;
+        match self.tx.try_send((self.sample_rate, raw)) {
+            Ok(()) => {
+                let n = self
+                    .state
+                    .loopback_sent_count
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                self.state
+                    .set_sub_status(&format!("В очереди/API #{} ({:.1} с)", n, dur_sec));
+            }
+            Err(e) => {
+                self.state.set_sub_status(&format!("Канал занят: {}", e));
+            }
+        }
+    }
+
+    fn process_chunk(&mut self, mono_chunk: Vec<f32>) {
+        let (threshold, pause_ms, max_sec) = self
+            .state
+            .config
+            .read()
+            .map(|c| {
+                (
+                    c.audio.loopback_threshold.clamp(0.002, 0.2),
+                    c.audio.loopback_pause_ms.clamp(150, 3000),
+                    c.audio.loopback_max_sec.clamp(3, 20),
+                )
+            })
+            .unwrap_or((0.015, 700, 10));
+
+        // 0.7 сек pre-roll, чтобы не съедались первые слова собеседника
+        let pre_roll_max = (self.sample_rate as usize * 700) / 1000;
+        let max_phrase_samples = self.sample_rate as usize * max_sec as usize;
+
+        if self.silero.is_some() {
+            if self.speaking {
+                self.buffer.extend_from_slice(&mono_chunk);
+            } else {
+                self.push_pre_roll(&mono_chunk, pre_roll_max);
+            }
+
+            self.resampler.push(&mono_chunk, &mut self.resamp_buf);
+
+            // Ползунок «Порог звука собеседника» плавно задаёт порог вероятности Silero (0.35..0.85)
+            let start_prob = (0.35 + threshold * 5.0).clamp(0.35, 0.85);
+            let keep_prob = (start_prob * 0.60).clamp(0.20, 0.60);
+            let pause_windows = ((pause_ms as usize) + 31) / 32;
+            let min_voiced_windows: usize = 8; // ~256 мс подтверждённой речи
+
+            while self.resamp_buf.len() >= 512 {
+                let chunk_i16: Vec<i16> = self
+                    .resamp_buf
+                    .drain(..512)
+                    .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
+                    .collect();
+
+                let prob = match self.silero.as_mut() {
+                    Some(vad) => vad.predict(chunk_i16),
+                    None => break,
+                };
+
+                if !self.speaking {
+                    if prob >= start_prob {
+                        self.speaking = true;
+                        self.silence_windows = 0;
+                        self.voiced_windows = 1;
+                        self.buffer.clear();
+                        self.buffer.extend(self.pre_roll.drain(..));
+                        self.state
+                            .set_sub_status(&format!("Silero: речь ({:.2})", prob));
+                    } else {
+                        self.state.set_sub_status(&format!(
+                            "Silero: ожидание ({:.2} / порог {:.2})",
+                            prob, start_prob
+                        ));
+                    }
+                } else {
+                    if prob >= keep_prob {
+                        self.silence_windows = 0;
+                        self.voiced_windows += 1;
+                        self.state
+                            .set_sub_status(&format!("Silero: речь ({:.2})", prob));
+                    } else {
+                        self.silence_windows += 1;
+                        self.state
+                            .set_sub_status(&format!("Silero: пауза ({:.2})", prob));
+                    }
+
+                    if self.buffer.len() >= max_phrase_samples {
+                        if self.voiced_windows >= min_voiced_windows {
+                            self.send_phrase();
+                        }
+                        self.reset_phrase();
+                    } else if self.silence_windows >= pause_windows {
+                        if self.voiced_windows >= min_voiced_windows {
+                            self.send_phrase();
+                        } else {
+                            self.state.set_sub_status("Silero: шум/звук отброшен");
+                        }
+                        self.reset_phrase();
+                    }
+                }
+            }
+        } else {
+            // Резервный RMS-детектор с 0.7 с pre-roll и гистерезисом
+            let rms = calc_rms(&mono_chunk);
+            let start_threshold = threshold;
+            let keep_threshold = (start_threshold * 0.45).max(0.002);
+            let pause_samples = (self.sample_rate as usize * pause_ms as usize) / 1000;
+            let min_voiced_samples = (self.sample_rate as usize * 200) / 1000;
+
+            if !self.speaking {
+                if rms >= start_threshold {
+                    self.speaking = true;
+                    self.silence_frames = 0;
+                    self.buffer.clear();
+                    self.buffer.extend(self.pre_roll.drain(..));
+                    self.buffer.extend_from_slice(&mono_chunk);
+                    self.voiced_frames = mono_chunk.len();
+                    self.state.set_sub_status("RMS: запись собеседника...");
+                } else {
+                    self.push_pre_roll(&mono_chunk, pre_roll_max);
+                    self.state
+                        .set_sub_status(&format!("RMS: тише порога ({:.3})", start_threshold));
+                }
+            } else {
+                self.buffer.extend_from_slice(&mono_chunk);
+                if rms >= keep_threshold {
+                    self.silence_frames = 0;
+                    self.voiced_frames += mono_chunk.len();
+                    self.state.set_sub_status("RMS: запись собеседника...");
+                } else {
+                    self.silence_frames += mono_chunk.len();
+                    self.state.set_sub_status("RMS: пауза перед отправкой...");
+                }
+
+                if self.buffer.len() >= max_phrase_samples {
+                    if self.voiced_frames >= min_voiced_samples {
+                        self.send_phrase();
+                    }
+                    self.reset_phrase();
+                } else if self.silence_frames >= pause_samples {
+                    if self.voiced_frames >= min_voiced_samples {
+                        self.send_phrase();
+                    } else {
+                        self.state.set_sub_status("RMS: короткий звук отброшен");
+                    }
+                    self.reset_phrase();
+                }
+            }
+        }
+    }
+}
+
 /// Фоновый поток перехвата звука собеседника (WASAPI Loopback с выбранного устройства вывода — наушники/колонки).
-/// Работает только когда включены субтитры (cfg.subtitles.enabled == true).
+/// Использует отдельный поток Silero VAD V5 (с pre-roll 0.7 с и гистерезисом), чтобы не тратить API на шумы и уведомления.
 pub fn spawn_loopback_listener(
     state: Arc<SharedState>,
-    incoming_tx: mpsc::Sender<Vec<u8>>,
+    incoming_tx: mpsc::Sender<(u32, Vec<f32>)>,
 ) {
     std::thread::spawn(move || loop {
         let selected_dev = state
@@ -833,63 +1084,80 @@ pub fn spawn_loopback_listener(
         let channels = supported.channels() as usize;
         let stream_cfg: rodio::cpal::StreamConfig = supported.into();
 
-        struct LoopbackVad {
-            state: Arc<SharedState>,
-            tx: mpsc::Sender<Vec<u8>>,
-            sample_rate: u32,
-            buffer: Vec<f32>,
-            speaking: bool,
-            silence_frames: usize,
-            voiced_frames: usize,
-        }
+        // Отдельный рабочий поток Silero VAD для собеседника с перехватом паники
+        let (worker_tx, worker_rx) = std_mpsc::sync_channel::<LoopbackMsg>(64);
+        let worker_state = state.clone();
+        let worker_inc_tx = incoming_tx.clone();
+        std::thread::spawn(move || {
+            let mut worker = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                LoopbackVadWorker::new(worker_state.clone(), worker_inc_tx.clone(), sample_rate)
+            })) {
+                Ok(w) => w,
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                        .unwrap_or("unknown panic");
+                    let short: String = msg.chars().take(60).collect();
+                    worker_state.set_sub_status(&format!("Silero err ({}) -> RMS", short));
+                    LoopbackVadWorker {
+                        state: worker_state.clone(),
+                        tx: worker_inc_tx,
+                        sample_rate,
+                        silero: None,
+                        resampler: Resampler16k::new(sample_rate),
+                        resamp_buf: VecDeque::with_capacity(2048),
+                        pre_roll: VecDeque::new(),
+                        buffer: Vec::new(),
+                        speaking: false,
+                        silence_windows: 0,
+                        voiced_windows: 0,
+                        silence_frames: 0,
+                        voiced_frames: 0,
+                    }
+                }
+            };
 
-        impl LoopbackVad {
-            fn reset(&mut self) {
-                self.buffer.clear();
-                self.speaking = false;
-                self.silence_frames = 0;
-                self.voiced_frames = 0;
-            }
-
-            fn send_phrase(&mut self) {
-                match encode_ogg_vorbis(&self.buffer, self.sample_rate) {
-                    Ok(ogg) => match self.tx.try_send(ogg) {
-                        Ok(()) => {
-                            let n = self
+            while let Ok(msg) = worker_rx.recv() {
+                match msg {
+                    LoopbackMsg::Reset => worker.reset_all(),
+                    LoopbackMsg::Audio(chunk) => {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            worker.process_chunk(chunk);
+                        }));
+                        if res.is_err() {
+                            worker.silero = None;
+                            worker.reset_all();
+                            worker
                                 .state
-                                .loopback_sent_count
-                                .fetch_add(1, Ordering::Relaxed)
-                                + 1;
-                            self.state
-                                .set_sub_status(&format!("В очереди/API #{}", n));
+                                .set_sub_status("Silero упал в работе -> резерв RMS");
                         }
-                        Err(e) => {
-                            self.state.set_sub_status(&format!("Канал занят: {}", e));
-                        }
-                    },
-                    Err(e) => {
-                        self.state.set_sub_status(&format!("Ошибка OGG: {}", e));
                     }
                 }
             }
+        });
 
-            fn process(&mut self, mono_chunk: Vec<f32>) {
-                let (subs_enabled, threshold, pause_ms, max_sec) = self
+        struct LoopbackCallback {
+            state: Arc<SharedState>,
+            worker_tx: std_mpsc::SyncSender<LoopbackMsg>,
+            was_active: bool,
+        }
+
+        impl LoopbackCallback {
+            fn handle(&mut self, mono_chunk: Vec<f32>) {
+                let subs_enabled = self
                     .state
                     .config
                     .read()
-                    .map(|c| {
-                        (
-                            c.subtitles.enabled,
-                            c.audio.loopback_threshold.clamp(0.002, 0.2),
-                            c.audio.loopback_pause_ms.clamp(150, 3000),
-                            c.audio.loopback_max_sec.clamp(3, 20),
-                        )
-                    })
-                    .unwrap_or((false, 0.015, 700, 10));
+                    .map(|c| c.subtitles.enabled)
+                    .unwrap_or(false);
 
                 if !subs_enabled {
-                    self.reset();
+                    if self.was_active {
+                        let _ = self.worker_tx.try_send(LoopbackMsg::Reset);
+                        self.was_active = false;
+                    }
                     if let Ok(mut lvl) = self.state.loopback_level.write() {
                         *lvl = 0.0;
                     }
@@ -902,50 +1170,15 @@ pub fn spawn_loopback_listener(
                     *lvl = (rms * 5.0).min(1.0);
                 }
 
-                let pause_samples = (self.sample_rate as usize * pause_ms as usize) / 1000;
-                let min_voiced_samples = (self.sample_rate as usize * 200) / 1000;
-                let max_phrase_samples = self.sample_rate as usize * max_sec as usize;
-
-                if rms >= threshold {
-                    self.speaking = true;
-                    self.silence_frames = 0;
-                    self.voiced_frames += mono_chunk.len();
-                    self.buffer.extend_from_slice(&mono_chunk);
-                    self.state.set_sub_status("Запись собеседника...");
-                    if self.buffer.len() >= max_phrase_samples {
-                        if self.voiced_frames >= min_voiced_samples {
-                            self.send_phrase();
-                        }
-                        self.reset();
-                    }
-                } else if self.speaking {
-                    self.buffer.extend_from_slice(&mono_chunk);
-                    self.silence_frames += mono_chunk.len();
-                    if self.silence_frames >= pause_samples {
-                        if self.voiced_frames >= min_voiced_samples {
-                            self.send_phrase();
-                        } else {
-                            self.state.set_sub_status("Короткий звук отброшен");
-                        }
-                        self.reset();
-                    } else {
-                        self.state.set_sub_status("Пауза перед отправкой...");
-                    }
-                } else {
-                    self.state
-                        .set_sub_status(&format!("Тише порога ({:.3})", threshold));
-                }
+                self.was_active = true;
+                let _ = self.worker_tx.try_send(LoopbackMsg::Audio(mono_chunk));
             }
         }
 
-        let mut vad = LoopbackVad {
+        let mut cb = LoopbackCallback {
             state: state.clone(),
-            tx: incoming_tx.clone(),
-            sample_rate,
-            buffer: Vec::new(),
-            speaking: false,
-            silence_frames: 0,
-            voiced_frames: 0,
+            worker_tx,
+            was_active: false,
         };
         let err_state = state.clone();
         let err_cb = move |err: rodio::cpal::StreamError| {
@@ -962,7 +1195,7 @@ pub fn spawn_loopback_listener(
                         .chunks(ch)
                         .map(|f| f.iter().copied().sum::<f32>() / ch as f32)
                         .collect();
-                    vad.process(mono);
+                    cb.handle(mono);
                 },
                 err_cb,
                 None,
@@ -977,7 +1210,7 @@ pub fn spawn_loopback_listener(
                             s / ch as f32
                         })
                         .collect();
-                    vad.process(mono);
+                    cb.handle(mono);
                 },
                 err_cb,
                 None,
@@ -995,7 +1228,7 @@ pub fn spawn_loopback_listener(
                             s / ch as f32
                         })
                         .collect();
-                    vad.process(mono);
+                    cb.handle(mono);
                 },
                 err_cb,
                 None,
