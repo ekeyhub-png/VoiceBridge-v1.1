@@ -59,9 +59,7 @@ fn main() -> eframe::Result<()> {
             }
             if let Ok(ru_sub) = translate_incoming_audio_gemini(&cfg, ogg_bytes).await {
                 if !ru_sub.is_empty() {
-                    if let Ok(mut sub) = state_in.subtitle_text.write() {
-                        *sub = ru_sub;
-                    }
+                    state_in.push_subtitle(ru_sub);
                 }
             }
         }
@@ -229,7 +227,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VoiceBridge v1.25")
+            .with_title("VoiceBridge v1.26")
             .with_transparent(true)
             .with_inner_size([380.0, 620.0])
             .with_min_inner_size([340.0, 500.0]),

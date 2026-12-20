@@ -338,11 +338,18 @@ pub fn spawn_loopback_listener(
         let stream = device.build_input_stream(
             &config.into(),
             move |data: &[f32], _| {
-                let subs_enabled = state_cb
+                let (subs_enabled, threshold, pause_ms, max_sec) = state_cb
                     .config
                     .read()
-                    .map(|c| c.subtitles.enabled)
-                    .unwrap_or(false);
+                    .map(|c| {
+                        (
+                            c.subtitles.enabled,
+                            c.audio.loopback_threshold.clamp(0.002, 0.2),
+                            c.audio.loopback_pause_ms.clamp(150, 3000),
+                            c.audio.loopback_max_sec.clamp(3, 20),
+                        )
+                    })
+                    .unwrap_or((false, 0.015, 700, 10));
 
                 if !subs_enabled {
                     buffer.clear();
@@ -368,10 +375,9 @@ pub fn spawn_loopback_listener(
                     *lvl = (rms * 5.0).min(1.0);
                 }
 
-                let threshold = 0.015_f32;
-                let pause_samples = (sample_rate as usize * 700) / 1000;
+                let pause_samples = (sample_rate as usize * pause_ms as usize) / 1000;
                 let min_voiced_samples = (sample_rate as usize * 200) / 1000;
-                let max_phrase_samples = sample_rate as usize * 10;
+                let max_phrase_samples = sample_rate as usize * max_sec as usize;
 
                 if rms >= threshold {
                     speaking = true;
@@ -379,12 +385,15 @@ pub fn spawn_loopback_listener(
                     voiced_frames += mono_chunk.len();
                     buffer.extend_from_slice(&mono_chunk);
                     if buffer.len() >= max_phrase_samples {
-                        if let Ok(ogg) = encode_ogg_vorbis(&buffer, sample_rate) {
-                            let _ = tx_cb.try_send(ogg);
+                        if voiced_frames >= min_voiced_samples {
+                            if let Ok(ogg) = encode_ogg_vorbis(&buffer, sample_rate) {
+                                let _ = tx_cb.try_send(ogg);
+                            }
                         }
                         buffer.clear();
                         voiced_frames = 0;
                         silence_frames = 0;
+                        speaking = false;
                     }
                 } else if speaking {
                     buffer.extend_from_slice(&mono_chunk);

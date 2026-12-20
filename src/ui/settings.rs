@@ -182,6 +182,25 @@ fn render_audio_keys_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
         ui.add(egui::Slider::new(&mut cfg.subtitles.bg_opacity, 0.20..=1.0).text("Непрозрачность окна субтитров"));
 
         ui.separator();
+        ui.label(egui::RichText::new("Субтитры собеседника (Loopback)").strong());
+        ui.add(
+            egui::Slider::new(&mut cfg.audio.loopback_pause_ms, 150..=3000)
+                .text("Задержка / пауза тишины (мс)"),
+        );
+        ui.add(
+            egui::Slider::new(&mut cfg.audio.loopback_threshold, 0.002..=0.10)
+                .text("Порог звука собеседника"),
+        );
+        ui.add(
+            egui::Slider::new(&mut cfg.audio.loopback_max_sec, 3..=20)
+                .text("Макс. длина фразы (с)"),
+        );
+        ui.add(
+            egui::Slider::new(&mut cfg.subtitles.max_lines, 1..=10)
+                .text("Макс. строк (предложений) на экране"),
+        );
+
+        ui.separator();
         ui.label(egui::RichText::new("Горячие клавиши").strong());
         egui::Grid::new("hotkeys_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label("Вкл/Выкл перевод:");

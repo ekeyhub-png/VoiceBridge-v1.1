@@ -352,6 +352,20 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                                 }
                             }
                         });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Задержка (пауза):");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cfg.audio.loopback_pause_ms, 150..=3000)
+                                    .suffix(" мс"),
+                            )
+                            .on_hover_text("Пауза тишины после фразы собеседника перед отправкой на перевод")
+                            .changed()
+                        {
+                            cfg_changed = true;
+                        }
+                    });
                 });
 
                 if cfg_changed {

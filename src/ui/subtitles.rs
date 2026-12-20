@@ -51,7 +51,7 @@ fn status_color(s: StageStatus) -> egui::Color32 {
 }
 
 pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
-    let (pos, size, locked, _opacity, font_size) = app
+    let (pos, size, locked, _opacity, font_size, max_lines) = app
         .state
         .config
         .read()
@@ -62,9 +62,10 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                 c.subtitles.locked,
                 c.subtitles.bg_opacity,
                 c.subtitles.font_size,
+                c.subtitles.max_lines.clamp(1, 10),
             )
         })
-        .unwrap_or(([420.0, 780.0], [680.0, 140.0], false, 0.45, 24.0));
+        .unwrap_or(([420.0, 780.0], [680.0, 220.0], false, 0.45, 24.0, 5));
 
     let builder = egui::ViewportBuilder::default()
         .with_title("VoiceBridge Subtitles")
@@ -247,9 +248,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if trash_resp.clicked() {
-                            if let Ok(mut sub) = state.subtitle_text.write() {
-                                sub.clear();
-                            }
+                            state.clear_subtitles();
                             if let Ok(mut st_msg) = state.status_message.write() {
                                 if st_msg.starts_with("STT:")
                                     || st_msg.starts_with("LLM:")
@@ -319,26 +318,49 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
 
                 ui.add_space(6.0);
 
-                // --- ТЕКСТ СУБТИТРОВ (ОТСТУП 10 PX ОТ КРАЁВ, ПЕРЕНОС СТРОК) ---
-                let text = state
-                    .subtitle_text
+                // --- ТЕКСТ СУБТИТРОВ (ДО 5 ПРЕДЛОЖЕНИЙ, ОТСТУП 10 PX, ПРОЗРАЧНЫЙ ФОН) ---
+                let lines: Vec<String> = state
+                    .subtitle_lines
                     .read()
-                    .map(|s| s.clone())
+                    .map(|q| {
+                        let skip = q.len().saturating_sub(max_lines);
+                        q.iter().skip(skip).cloned().collect()
+                    })
                     .unwrap_or_default();
 
                 egui::Frame::none()
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(text)
-                                        .size(font_size)
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .wrap(),
-                            );
-                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt("subtitle_lines_scroll")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let total = lines.len();
+                                for (idx, line) in lines.iter().enumerate() {
+                                    let is_latest = idx + 1 == total;
+                                    let color = if is_latest {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        egui::Color32::from_rgb(205, 210, 220)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(line)
+                                                .size(font_size)
+                                                .color(color),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if !is_latest {
+                                        ui.add_space(4.0);
+                                    }
+                                }
+                            });
                     });
 
                 if !locked {

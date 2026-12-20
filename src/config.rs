@@ -40,12 +40,34 @@ pub struct PromptPreset {
     pub prompt: String,
 }
 
+fn default_loopback_pause_ms() -> u32 {
+    700
+}
+
+fn default_loopback_threshold() -> f32 {
+    0.015
+}
+
+fn default_loopback_max_sec() -> u32 {
+    10
+}
+
+fn default_subtitle_max_lines() -> usize {
+    5
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub input_device: String,
     pub output_device: String,
     #[serde(default)]
     pub loopback_device: String,
+    #[serde(default = "default_loopback_pause_ms")]
+    pub loopback_pause_ms: u32,
+    #[serde(default = "default_loopback_threshold")]
+    pub loopback_threshold: f32,
+    #[serde(default = "default_loopback_max_sec")]
+    pub loopback_max_sec: u32,
     pub vad_mode: bool,
     pub vad_pause_ms: u32,
     pub vad_threshold: f32,
@@ -79,6 +101,8 @@ pub struct SubtitleConfig {
     pub locked: bool,
     pub font_size: f32,
     pub bg_opacity: f32,
+    #[serde(default = "default_subtitle_max_lines")]
+    pub max_lines: usize,
     pub pos: [f32; 2],
     pub size: [f32; 2],
 }
@@ -137,6 +161,9 @@ impl Default for AppConfig {
                 input_device: String::new(),
                 output_device: String::new(),
                 loopback_device: String::new(),
+                loopback_pause_ms: default_loopback_pause_ms(),
+                loopback_threshold: default_loopback_threshold(),
+                loopback_max_sec: default_loopback_max_sec(),
                 vad_mode: true,
                 vad_pause_ms: 2000,
                 vad_threshold: 0.035,
@@ -155,8 +182,9 @@ impl Default for AppConfig {
                 locked: false,
                 font_size: 24.0,
                 bg_opacity: 0.45,
+                max_lines: default_subtitle_max_lines(),
                 pos: [420.0, 780.0],
-                size: [680.0, 140.0],
+                size: [680.0, 220.0],
             },
             hotkeys: HotkeysConfig {
                 toggle_translate: "F8".to_string(),
@@ -239,7 +267,7 @@ impl AppConfig {
          Strict rules:\n\
          1. Output ONLY the Russian translation. No explanations, no quotes, no markdown, no prefixes.\n\
          2. Preserve the exact tone, slang, emotions, and explicit/informal language if present — never censor or soften.\n\
-         3. Keep phrasing concise and natural so it reads instantly as live subtitles.\n\
+         3. Output complete, natural Russian sentences so they read smoothly as live subtitles. No bullet lists, numbering, or extra blank lines.\n\
          4. Do not force a specific grammatical gender; follow only what is clear from the speaker's words.\n\
          5. If the audio contains only silence, background noise, breathing, laughter, clicks, or no actual speech, output strictly: [NO_SPEECH]"
             .to_string()
