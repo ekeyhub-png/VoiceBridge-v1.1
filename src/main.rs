@@ -275,12 +275,19 @@ fn main() -> eframe::Result<()> {
         }
     });
 
+    let app_icon = std::sync::Arc::new(egui::IconData {
+        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    });
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VoiceBridge v1.32")
+            .with_title("VoiceBridge v1.34")
+            .with_icon(app_icon)
             .with_transparent(true)
-            .with_inner_size([380.0, 740.0])
-            .with_min_inner_size([340.0, 640.0]),
+            .with_inner_size([430.0, 820.0])
+            .with_min_inner_size([380.0, 640.0]),
         ..Default::default()
     };
 

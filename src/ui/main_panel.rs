@@ -34,6 +34,23 @@ const KOKORO_VOICES: &[(&str, &str)] = &[
 ];
 
 pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
+    // Закрепляем нижнюю панель с кнопками «Настройки» и «Помощь» (отступ 10 px снизу), чтобы они всегда были видны
+    let bottom_frame = egui::Frame::side_top_panel(&ctx.style())
+        .inner_margin(egui::Margin { left: 10.0, right: 10.0, top: 6.0, bottom: 10.0 });
+    egui::TopBottomPanel::bottom("main_bottom_bar")
+        .frame(bottom_frame)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("⚙ Настройки").clicked() {
+                    app.show_settings = true;
+                }
+                if ui.button("? Помощь").clicked() {
+                    app.show_settings = true;
+                    app.settings_tab = SettingsTab::Help;
+                }
+            });
+        });
+
     egui::CentralPanel::default().show(ctx, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
             // --- ШАПКА СТАТУСА ---
@@ -485,7 +502,7 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new("ПОСЛЕДНИЕ ФРАЗЫ").small().strong().color(egui::Color32::GRAY));
                 egui::ScrollArea::vertical()
                     .id_salt("recent_phrases_scroll")
-                    .min_scrolled_height(180.0)
+                    .min_scrolled_height(130.0)
                     .max_height(240.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -502,19 +519,7 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                     });
             });
 
-            ui.add_space(8.0);
 
-            // --- НИЖНЯЯ ПАНЕЛЬ ---
-            ui.horizontal(|ui| {
-                if ui.button("⚙ Настройки").clicked() {
-                    app.show_settings = true;
-                }
-                if ui.button("? Помощь").clicked() {
-                    app.show_settings = true;
-                    app.settings_tab = SettingsTab::Help;
-                }
-            });
-            ui.add_space(10.0);
         });
     });
 }

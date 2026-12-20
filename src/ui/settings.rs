@@ -12,10 +12,17 @@ pub fn render_settings_window(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
         }
     });
 
+    let app_icon = std::sync::Arc::new(egui::IconData {
+        rgba: include_bytes!("../../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    });
+
     let builder = egui::ViewportBuilder::default()
         .with_title("Настройки — VoiceBridge")
+        .with_icon(app_icon)
         .with_position(spawn_pos)
-        .with_inner_size([540.0, 580.0])
+        .with_inner_size([580.0, 650.0])
         .with_min_inner_size([420.0, 460.0])
         .with_resizable(true);
 
