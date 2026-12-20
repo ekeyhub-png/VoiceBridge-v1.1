@@ -1,9 +1,29 @@
 use crate::config::AppConfig;
+use crate::templates::TemplateStore;
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc, RwLock,
 };
+
+/// Элемент очереди воспроизведения (общий FIFO для фраз и заготовок).
+#[derive(Debug, Clone)]
+pub enum PlayItem {
+    /// Обычная фраза: глохнет при «Прямом микрофоне» и отменяется при смене epoch.
+    Speech {
+        epoch: u64,
+        mp3: Vec<u8>,
+        speed: f32,
+    },
+    /// Заготовка: играет независимо от «Прямого микрофона», отменяется только
+    /// «Сбросом» и мьютом (template_epoch).
+    Template {
+        cancel_epoch: u64,
+        id: String,
+        mp3: Vec<u8>,
+        speed: f32,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageStatus {
@@ -53,6 +73,18 @@ pub struct SharedState {
     /// Поколение очереди: инкрементируется при «Сбросе», мьюте и переключении
     /// «Прямого микрофона». Фразы/задачи с устаревшим epoch отбрасываются.
     pub epoch: AtomicU64,
+    /// Поколение заготовок: инкрементируется только при «Сбросе» и мьюте
+    /// («Прямой микрофон» заготовки не отменяет).
+    pub template_epoch: AtomicU64,
+    /// Сколько заготовок стоит в очереди плеера (включая играющую).
+    pub template_queue_count: AtomicUsize,
+    /// id заготовки, которая сейчас играет в выход (для индикации в UI).
+    pub template_playing: RwLock<Option<String>>,
+    /// Позиция и полная длительность текущей заготовки (мс) для полосы прогресса.
+    pub template_play_pos_ms: AtomicU32,
+    pub template_play_total_ms: AtomicU32,
+    /// Хранилище заготовок (Templates/templates.json + mp3).
+    pub templates: RwLock<TemplateStore>,
     pub subtitle_text: RwLock<String>,
     pub subtitle_lines: RwLock<VecDeque<String>>,
     pub logs: RwLock<VecDeque<PhraseLog>>,
@@ -63,6 +95,10 @@ pub struct SharedState {
 
 impl SharedState {
     pub fn new(config: AppConfig) -> Arc<Self> {
+        Self::new_with_store(config, TemplateStore::load())
+    }
+
+    pub fn new_with_store(config: AppConfig, store: TemplateStore) -> Arc<Self> {
         Arc::new(Self {
             config: RwLock::new(config),
             translate_enabled: AtomicBool::new(false),
@@ -79,6 +115,12 @@ impl SharedState {
             routing: RwLock::new(RoutingState::default()),
             queue_count: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
+            template_epoch: AtomicU64::new(0),
+            template_queue_count: AtomicUsize::new(0),
+            template_playing: RwLock::new(None),
+            template_play_pos_ms: AtomicU32::new(0),
+            template_play_total_ms: AtomicU32::new(0),
+            templates: RwLock::new(store),
             subtitle_text: RwLock::new("VoiceBridge готов к работе.".to_string()),
             subtitle_lines: RwLock::new(VecDeque::from(["VoiceBridge готов к работе.".to_string()])),
             logs: RwLock::new(VecDeque::with_capacity(10)),
@@ -98,14 +140,45 @@ impl SharedState {
         self.epoch.load(Ordering::SeqCst) == epoch
     }
 
-    /// Начать новое поколение и сбросить состояние очереди (текущее воспроизведение,
-    /// фразы в каналах и в обработке отбрасываются, т.к. их epoch устарел).
+    /// Текущее поколение заготовок (отменяется только «Сбросом» и мьютом).
+    pub fn template_epoch(&self) -> u64 {
+        self.template_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn is_template_current(&self, epoch: u64) -> bool {
+        self.template_epoch.load(Ordering::SeqCst) == epoch
+    }
+
+    /// Полный сброс очереди: и фразы, и заготовки («Сброс», включение мьюта).
     fn bump_epoch_and_clear(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.template_epoch.fetch_add(1, Ordering::SeqCst);
         self.tts_generating.store(false, Ordering::SeqCst);
         self.queue_count.store(0, Ordering::SeqCst);
+        self.template_queue_count.store(0, Ordering::SeqCst);
+        self.template_play_pos_ms.store(0, Ordering::SeqCst);
+        self.template_play_total_ms.store(0, Ordering::SeqCst);
+        if let Ok(mut p) = self.template_playing.write() {
+            *p = None;
+        }
         if let Ok(mut r) = self.routing.write() {
             *r = RoutingState::default();
+        }
+    }
+
+    /// Сброс только речевой цепочки («Прямой микрофон»): заготовки в очереди
+    /// остаются играть, поэтому их счётчик сохраняется в queue_count.
+    fn bump_speech_epoch_only(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.tts_generating.store(false, Ordering::SeqCst);
+        let tq = self.template_queue_count.load(Ordering::SeqCst);
+        self.queue_count.store(tq, Ordering::SeqCst);
+        if let Ok(mut r) = self.routing.write() {
+            r.translate = StageStatus::Idle;
+            r.tts = StageStatus::Idle;
+            if tq == 0 {
+                r.send = StageStatus::Idle;
+            }
         }
     }
 
@@ -119,7 +192,7 @@ impl SharedState {
     pub fn toggle_passthrough(&self) -> bool {
         let was_active = self.passthrough_active.fetch_xor(true, Ordering::SeqCst);
         let now_active = !was_active;
-        self.bump_epoch_and_clear();
+        self.bump_speech_epoch_only();
         if !now_active {
             self.translate_enabled.store(true, Ordering::SeqCst);
         }
@@ -303,5 +376,61 @@ fn set_rw_string_if_changed(lock: &RwLock<String>, new_val: &str) {
     }
     if let Ok(mut cur) = lock.write() {
         *cur = new_val.to_string();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::templates::TemplateStore;
+    use std::path::PathBuf;
+
+    fn test_state() -> Arc<SharedState> {
+        // Хранилище в несуществующей папке: диск не трогаем.
+        let dir = std::env::temp_dir().join("vb_state_test_no_store");
+        SharedState::new_with_store(AppConfig::default(), TemplateStore::empty(PathBuf::from(dir)))
+    }
+
+    #[test]
+    fn passthrough_cancels_speech_but_not_templates() {
+        let st = test_state();
+        let speech_epoch = st.epoch();
+        let tpl_epoch = st.template_epoch();
+        st.queue_count.store(2, Ordering::SeqCst);
+        st.template_queue_count.store(1, Ordering::SeqCst);
+
+        st.toggle_passthrough();
+
+        assert!(!st.is_current(speech_epoch));
+        assert!(st.is_template_current(tpl_epoch));
+        // В очереди осталась только заготовка.
+        assert_eq!(st.queue_count.load(Ordering::SeqCst), 1);
+        assert_eq!(st.template_queue_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn mute_and_reset_cancel_templates() {
+        let st = test_state();
+        let tpl_epoch = st.template_epoch();
+        st.queue_count.store(1, Ordering::SeqCst);
+        st.template_queue_count.store(1, Ordering::SeqCst);
+        if let Ok(mut p) = st.template_playing.write() {
+            *p = Some("id".to_string());
+        }
+
+        st.trigger_reset();
+        assert!(!st.is_template_current(tpl_epoch));
+        assert_eq!(st.queue_count.load(Ordering::SeqCst), 0);
+        assert_eq!(st.template_queue_count.load(Ordering::SeqCst), 0);
+        assert!(st.template_playing.read().unwrap().is_none());
+
+        let tpl_epoch2 = st.template_epoch();
+        st.template_queue_count.store(1, Ordering::SeqCst);
+        st.toggle_mute(); // включаем мьют
+        assert!(!st.is_template_current(tpl_epoch2));
+        // Снятие мьюта не начинает новое поколение.
+        let tpl_epoch3 = st.template_epoch();
+        st.toggle_mute();
+        assert!(st.is_template_current(tpl_epoch3));
     }
 }

@@ -4,12 +4,13 @@ mod audio;
 mod config;
 mod net;
 mod state;
+mod templates;
 mod ui;
 
 use crate::audio::{encode_ogg_vorbis_normalized, list_audio_devices, spawn_loopback_listener, spawn_mic_listener, spawn_passthrough_output, spawn_player};
 use crate::config::AppConfig;
 use crate::net::{synthesize_edge_tts_with_diag, transcribe_audio, translate_audio_gemini_direct, translate_incoming_audio_gemini, translate_with_router};
-use crate::state::{SharedState, StageStatus};
+use crate::state::{PlayItem, SharedState, StageStatus};
 use crate::ui::VoiceBridgeApp;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -43,7 +44,7 @@ fn main() -> eframe::Result<()> {
     // Канал захвата фраз с микрофона -> конвейер обработки -> строгая FIFO очередь вывода
     // Первый элемент каждой фразы — epoch (поколение очереди), см. SharedState::epoch.
     let (phrase_tx, mut phrase_rx) = mpsc::channel::<(u64, u32, Vec<f32>)>(8);
-    let (play_tx, play_rx) = mpsc::channel::<(u64, Vec<u8>, f32)>(8);
+    let (play_tx, play_rx) = mpsc::unbounded_channel::<PlayItem>();
 
     let (pass_tx, pass_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<f32>)>(16);
     spawn_passthrough_output(state.clone(), pass_rx);
@@ -99,6 +100,7 @@ fn main() -> eframe::Result<()> {
     spawn_player(state.clone(), play_rx);
 
     // Воркер сетевого конвейера (STT -> LLM -> Edge TTS)
+    let play_tx_ui = play_tx.clone();
     let state_net = state.clone();
     rt.spawn(async move {
         while let Some((epoch, sample_rate, raw_samples)) = phrase_rx.recv().await {
@@ -258,7 +260,7 @@ fn main() -> eframe::Result<()> {
                     if let Ok(mut m) = state_net.status_message.write() {
                         *m = "Готов".to_string();
                     }
-                    let _ = play_tx.send((epoch, mp3, speed)).await;
+                    let _ = play_tx.send(PlayItem::Speech { epoch, mp3, speed });
                 }
                 Err(e) => {
                     let err_msg = format!("TTS: {}", e);
@@ -296,6 +298,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "VoiceBridge v1.0",
         options,
-        Box::new(move |cc| Ok(Box::new(VoiceBridgeApp::new(cc, state, rt_handle)))),
+        Box::new(move |cc| Ok(Box::new(VoiceBridgeApp::new(cc, state, rt_handle, play_tx_ui)))),
     )
 }

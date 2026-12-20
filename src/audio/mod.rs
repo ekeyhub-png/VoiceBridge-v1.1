@@ -1,14 +1,18 @@
-use crate::state::{RoutingState, SharedState, StageStatus};
+use crate::state::{PlayItem, RoutingState, SharedState, StageStatus};
 use anyhow::Result;
 use rodio::buffer::SamplesBuffer;
 use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rodio::Source;
 use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use voice_activity_detector::VoiceActivityDetector;
+
+/// Токен последнего запроса предпрослушивания (новый preview отменяет предыдущий).
+static PREVIEW_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn list_audio_devices() -> (Vec<String>, Vec<String>) {
     let host = rodio::cpal::default_host();
@@ -40,18 +44,54 @@ fn find_output_device(target_device_name: Option<&str>) -> Result<rodio::cpal::D
     Ok(device)
 }
 
-/// Фоновый поток воспроизведения очереди фраз в выбранное устройство вывода (VB-Cable).
+/// Фоновый поток воспроизведения очереди фраз и заготовок в выбранное устройство вывода (VB-Cable).
 /// Аудиовыход (`OutputStream`) открывается один раз и переоткрывается только при смене устройства,
 /// а не на каждую фразу — без лишних щелчков и задержки на инициализацию.
-pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::Receiver<(u64, Vec<u8>, f32)>) {
+pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::UnboundedReceiver<PlayItem>) {
     std::thread::spawn(move || {
+        enum Active {
+            Speech(u64),
+            Template(u64, String),
+        }
+
+        let is_valid = |active: &Active, st: &SharedState| -> bool {
+            match active {
+                Active::Speech(e) => {
+                    st.is_current(*e) && !st.passthrough_active.load(Ordering::SeqCst)
+                }
+                // «Прямой микрофон» заготовки не глушит.
+                Active::Template(e, _) => st.is_template_current(*e),
+            }
+        };
+
         let mut output: Option<(rodio::OutputStream, rodio::OutputStreamHandle, String)> = None;
 
-        while let Some((epoch, mp3_bytes, speed)) = rx.blocking_recv() {
-            // Фраза из устаревшего поколения (сброс/мьют/прямой микрофон) — отбрасываем.
-            if !state.is_current(epoch) {
-                continue;
-            }
+        while let Some(item) = rx.blocking_recv() {
+            let (active, mp3_bytes, speed) = match item {
+                PlayItem::Speech { epoch, mp3, speed } => {
+                    if !state.is_current(epoch) {
+                        continue;
+                    }
+                    (Active::Speech(epoch), mp3, speed)
+                }
+                PlayItem::Template {
+                    cancel_epoch,
+                    id,
+                    mp3,
+                    speed,
+                } => {
+                    if !state.is_template_current(cancel_epoch) {
+                        continue;
+                    }
+                    if let Ok(mut p) = state.template_playing.write() {
+                        *p = Some(id.clone());
+                    }
+                    state.template_play_pos_ms.store(0, Ordering::Relaxed);
+                    state.template_play_total_ms.store(0, Ordering::Relaxed);
+                    (Active::Template(cancel_epoch, id), mp3, speed)
+                }
+            };
+
             if let Ok(mut r) = state.routing.write() {
                 r.send = StageStatus::Active;
             }
@@ -78,29 +118,45 @@ pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::Receiver<(u64, Vec<u8
 
             if let Some((_, handle, _)) = &output {
                 match rodio::Decoder::new(Cursor::new(mp3_bytes)) {
-                    Ok(source) => match rodio::Sink::try_new(handle) {
-                        Ok(sink) => {
-                            sink.set_speed(speed.clamp(0.5, 1.5));
-                            sink.append(source);
-                            while !sink.empty() {
-                                if !state.is_current(epoch)
-                                    || state.passthrough_active.load(Ordering::SeqCst)
-                                {
-                                    sink.stop();
-                                    break;
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(25));
+                    Ok(source) => {
+                        let is_tpl = matches!(active, Active::Template(..));
+                        if is_tpl {
+                            if let Some(d) = source.total_duration() {
+                                state.template_play_total_ms.store(
+                                    d.as_millis().min(u32::MAX as u128) as u32,
+                                    Ordering::Relaxed,
+                                );
                             }
                         }
-                        Err(e) => tracing::error!("Ошибка воспроизведения: {}", e),
-                    },
+                        match rodio::Sink::try_new(handle) {
+                            Ok(sink) => {
+                                sink.set_speed(speed.clamp(0.5, 1.5));
+                                sink.append(source);
+                                while !sink.empty() {
+                                    if is_tpl {
+                                        state.template_play_pos_ms.store(
+                                            sink.get_pos().as_millis().min(u32::MAX as u128)
+                                                as u32,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    if !is_valid(&active, &state) {
+                                        sink.stop();
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(25));
+                                }
+                            }
+                            Err(e) => tracing::error!("Ошибка воспроизведения: {}", e),
+                        }
+                    }
                     Err(e) => tracing::error!("Ошибка декодирования MP3: {}", e),
                 }
             }
 
             // Если поколение сменилось во время воспроизведения, состояние уже сброшено
-            // (trigger_reset/мьют/passthrough), счётчик очереди обнулён — ничего не трогаем.
-            if state.is_current(epoch) {
+            // (trigger_reset/мьют/passthrough), счётчики обнулены/пересчитаны — не трогаем их.
+            if is_valid(&active, &state) {
                 if let Ok(mut r) = state.routing.write() {
                     r.send = StageStatus::Done;
                 }
@@ -109,19 +165,46 @@ pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::Receiver<(u64, Vec<u8
                     Ordering::SeqCst,
                     |v| Some(v.saturating_sub(1)),
                 );
+                if let Active::Template(_, id) = &active {
+                    let _ = state.template_queue_count.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                    if let Ok(mut p) = state.template_playing.write() {
+                        if p.as_deref() == Some(id.as_str()) {
+                            *p = None;
+                        }
+                    }
+                    state.template_play_pos_ms.store(0, Ordering::Relaxed);
+                    state.template_play_total_ms.store(0, Ordering::Relaxed);
+                }
 
                 // Через 1.5 сек возвращаем статусы в жёлтый (если очередь пуста)
                 let st_idle = state.clone();
+                let active_owned = match &active {
+                    Active::Speech(e) => Active::Speech(*e),
+                    Active::Template(e, id) => Active::Template(*e, id.clone()),
+                };
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
                     if st_idle.queue_count.load(Ordering::SeqCst) == 0
-                        && st_idle.is_current(epoch)
+                        && is_valid(&active_owned, &st_idle)
                     {
                         if let Ok(mut r) = st_idle.routing.write() {
                             *r = RoutingState::default();
                         }
                     }
                 });
+            } else if let Active::Template(_, id) = &active {
+                // Заготовку отменили во время воспроизведения (сброс/мьют) — снять индикацию.
+                if let Ok(mut p) = state.template_playing.write() {
+                    if p.as_deref() == Some(id.as_str()) {
+                        *p = None;
+                    }
+                }
+                state.template_play_pos_ms.store(0, Ordering::Relaxed);
+                state.template_play_total_ms.store(0, Ordering::Relaxed);
             }
         }
     });
@@ -138,6 +221,58 @@ pub fn play_test_mp3(mp3_bytes: Vec<u8>, playback_speed: f32) -> Result<()> {
     sink.append(source);
     sink.sleep_until_end();
     Ok(())
+}
+
+/// Предпрослушивание заготовки в устройство вывода по умолчанию (в наушники, не собеседнику).
+/// Не идёт через очередь плеера; новый вызов отменяет предыдущее прослушивание.
+pub fn play_preview_mp3(state: Arc<SharedState>, mp3_bytes: Vec<u8>, playback_speed: f32) {
+    let token = PREVIEW_TOKEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let fail = |msg: String| {
+            store_status_message(&state, msg);
+        };
+        let device = match find_output_device(None) {
+            Ok(d) => d,
+            Err(e) => {
+                fail(format!("Templates: {}", e));
+                return;
+            }
+        };
+        let (_stream, stream_handle) = match rodio::OutputStream::try_from_device(&device) {
+            Ok(s) => s,
+            Err(e) => {
+                fail(format!("Templates: {}", e));
+                return;
+            }
+        };
+        let sink = match rodio::Sink::try_new(&stream_handle) {
+            Ok(s) => s,
+            Err(e) => {
+                fail(format!("Templates: {}", e));
+                return;
+            }
+        };
+        match rodio::Decoder::new(Cursor::new(mp3_bytes)) {
+            Ok(source) => {
+                sink.set_speed(playback_speed.clamp(0.5, 1.5));
+                sink.append(source);
+                while !sink.empty() {
+                    if PREVIEW_TOKEN.load(Ordering::SeqCst) != token {
+                        sink.stop();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+            Err(e) => fail(format!("Templates: MP3: {}", e)),
+        }
+    });
+}
+
+fn store_status_message(state: &SharedState, msg: String) {
+    if let Ok(mut m) = state.status_message.write() {
+        *m = msg;
+    }
 }
 
 /// Поток прямого проброса микрофона в CABLE Input (режим «Перехват»)

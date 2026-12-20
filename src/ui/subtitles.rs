@@ -1,4 +1,5 @@
 use crate::state::{SharedState, StageStatus};
+use crate::ui::templates_panel::{self, PANEL_WIDTH};
 use crate::ui::VoiceBridgeApp;
 use eframe::egui;
 use std::sync::atomic::Ordering;
@@ -6,6 +7,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 static LAST_GEOM_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
+/// После переключения колонки Templates окно меняет ширину не мгновенно —
+/// на это время не сохраняем промежуточную геометрию.
+static GEOM_SUSPEND_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
 const GEOM_EPS: f32 = 0.5;
 const GEOM_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -29,11 +33,26 @@ fn save_geometry_if_changed(state: &SharedState, pos: [f32; 2], size: [f32; 2]) 
     if size[0] < 50.0 || size[1] < 30.0 {
         return;
     }
-    let changed = state
-        .config
-        .read()
-        .map(|c| !same_f32(c.subtitles.pos, pos) || !same_f32(c.subtitles.size, size))
-        .unwrap_or(false);
+    if let Ok(until) = GEOM_SUSPEND_UNTIL.lock() {
+        if until.map(|t| Instant::now() < t).unwrap_or(false) {
+            return;
+        }
+    }
+    // Ширину раскрытой колонки Templates не сохраняем: при следующем запуске
+    // окно откроется в том же виде, а колонка добавит свою ширину сама.
+    let (saved_size, changed) = match state.config.read() {
+        Ok(cfg) => {
+            let saved_size = if cfg.subtitles.templates_open {
+                [(size[0] - PANEL_WIDTH).max(200.0), size[1]]
+            } else {
+                size
+            };
+            let changed = !same_f32(cfg.subtitles.pos, pos)
+                || !same_f32(cfg.subtitles.size, saved_size);
+            (saved_size, changed)
+        }
+        Err(_) => return,
+    };
     if !changed {
         return;
     }
@@ -53,18 +72,60 @@ fn save_geometry_if_changed(state: &SharedState, pos: [f32; 2], size: [f32; 2]) 
         let Ok(mut cfg) = state.config.write() else {
             return;
         };
-        if same_f32(cfg.subtitles.pos, pos) && same_f32(cfg.subtitles.size, size) {
+        if same_f32(cfg.subtitles.pos, pos) && same_f32(cfg.subtitles.size, saved_size) {
             return;
         }
         cfg.subtitles.pos = pos;
-        cfg.subtitles.size = size;
+        cfg.subtitles.size = saved_size;
         cfg.clone()
     };
     let _ = snapshot.save();
 }
 
+/// Текстовая область субтитров (слева; при открытой панели Templates — левая колонка).
+fn render_subtitle_text(
+    ui: &mut egui::Ui,
+    lines: &[String],
+    text_bg: egui::Color32,
+    font_size: f32,
+) {
+    egui::Frame::none()
+        .fill(text_bg)
+        .inner_margin(egui::Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.set_min_height(ui.available_height());
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt("subtitle_lines_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let total = lines.len();
+                    for (idx, line) in lines.iter().enumerate() {
+                        let is_latest = idx + 1 == total;
+                        let color = if is_latest {
+                            egui::Color32::WHITE
+                        } else {
+                            egui::Color32::from_rgb(205, 210, 220)
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(line).size(font_size).color(color),
+                            )
+                            .wrap(),
+                        );
+                        if !is_latest {
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+        });
+}
+
 pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
-    let (pos, size, opacity, font_size, max_lines) = app
+    let (pos, size, opacity, font_size, max_lines, tpl_open) = app
         .state
         .config
         .read()
@@ -75,9 +136,10 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                 c.subtitles.bg_opacity,
                 c.subtitles.font_size,
                 c.subtitles.max_lines.clamp(1, 10),
+                c.subtitles.templates_open,
             )
         })
-        .unwrap_or(([420.0, 780.0], [680.0, 220.0], 0.45, 24.0, 5));
+        .unwrap_or(([420.0, 780.0], [680.0, 220.0], 0.45, 24.0, 5, false));
 
     // Позицию/размер из конфига применяем только при создании окна,
     // дальше окно остаётся там, куда его перетащил/растянул пользователь.
@@ -88,12 +150,18 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
         .with_transparent(true)
         .with_always_on_top()
         .with_resizable(true)
-        .with_min_inner_size([360.0, 90.0]);
+        .with_min_inner_size(if tpl_open { [680.0, 120.0] } else { [360.0, 90.0] });
     if first_frame {
-        builder = builder.with_position(pos).with_inner_size(size);
+        let w = size[0] + if tpl_open { PANEL_WIDTH } else { 0.0 };
+        builder = builder
+            .with_position(pos)
+            .with_inner_size([w, size[1]]);
     }
 
     let state = app.state.clone();
+    let rt = app.rt.clone();
+    let play_tx = app.play_tx.clone();
+    let templates_ui = &mut app.templates_ui;
 
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("voicebridge_subtitles"),
@@ -117,7 +185,25 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                 .stroke(egui::Stroke::new(1.0_f32, border));
 
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                let header_resp = egui::Frame::none()
+                // Высота шапки: кнопки 30 px + отступы 6+6 = 42 px (см. inner_margin ниже).
+                let header_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), 42.0),
+                );
+                // Границы кнопок в шапке: drag-зоны регистрируются после отрисовки
+                // и не должны перекрывать кнопки (иначе egui отдаёт перетаскивание
+                // верхнему drag-виджету и клики по кнопкам теряются).
+                let mut left_buttons_span: Option<(f32, f32)> = None;
+                let mut right_buttons_left_x = header_rect.max.x;
+                let mut mark_left_button = |resp: &egui::Response, span: &mut Option<(f32, f32)>| {
+                    let r = resp.rect;
+                    *span = Some(match *span {
+                        Some((a, b)) => (a.min(r.min.x), b.max(r.max.x)),
+                        None => (r.min.x, r.max.x),
+                    });
+                };
+
+                egui::Frame::none()
                     .fill(header_bg)
                     .inner_margin(egui::Margin {
                         left: 8.0,
@@ -130,11 +216,26 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     let routing = state.routing.read().map(|r| r.clone()).unwrap_or_default();
                     let q_count = state.queue_count.load(Ordering::SeqCst);
 
-                    ui.colored_label(status_color(routing.translate), "● Перевод");
+                    // В узком окне (панель Templates свёрнута) подписи статусов заменяются
+                    // на цветные точки с подсказками, чтобы шапка не переполнялась.
+                    let wide_header = ui.available_width() >= 880.0;
+                    ui.colored_label(
+                        status_color(routing.translate),
+                        if wide_header { "● Перевод" } else { "●" },
+                    )
+                    .on_hover_text("Перевод");
                     ui.label("→");
-                    ui.colored_label(status_color(routing.tts), "● Озвучка");
+                    ui.colored_label(
+                        status_color(routing.tts),
+                        if wide_header { "● Озвучка" } else { "●" },
+                    )
+                    .on_hover_text("Озвучка");
                     ui.label("→");
-                    ui.colored_label(status_color(routing.send), "● Отправка");
+                    ui.colored_label(
+                        status_color(routing.send),
+                        if wide_header { "● Отправка" } else { "●" },
+                    )
+                    .on_hover_text("Отправка");
 
                     if q_count > 0 {
                         ui.add_space(6.0);
@@ -143,13 +244,12 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 .color(egui::Color32::from_rgb(74, 222, 128))
                                 .strong(),
                         );
-                        if ui
-                            .button(
-                                egui::RichText::new("■ Сброс")
-                                    .color(egui::Color32::from_rgb(248, 113, 113)),
-                            )
-                            .clicked()
-                        {
+                        let reset_resp = ui.button(
+                            egui::RichText::new("■ Сброс")
+                                .color(egui::Color32::from_rgb(248, 113, 113)),
+                        );
+                        mark_left_button(&reset_resp, &mut left_buttons_span);
+                        if reset_resp.clicked() {
                             state.trigger_reset();
                         }
                     }
@@ -169,13 +269,13 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 .color(egui::Color32::WHITE)
                                 .strong(),
                         )
-                        .fill(egui::Color32::from_rgb(55, 65, 81))
+                        .fill(egui::Color32::from_rgb(66, 72, 84))
                     };
-                    if ui
+                    let mute_resp = ui
                         .add(mute_btn)
-                        .on_hover_text("Выключить микрофон (мьют)")
-                        .clicked()
-                    {
+                        .on_hover_text("Выключить микрофон (мьют)");
+                    mark_left_button(&mute_resp, &mut left_buttons_span);
+                    if mute_resp.clicked() {
                         state.toggle_mute();
                     }
 
@@ -203,11 +303,11 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                         )
                         .fill(egui::Color32::from_rgb(220, 38, 38))
                     };
-                    if ui
+                    let mode_resp = ui
                         .add(mode_btn)
-                        .on_hover_text("Зелёный: живой микрофон напрямую | Красный: перевод и генерация голоса")
-                        .clicked()
-                    {
+                        .on_hover_text("Зелёный: живой микрофон напрямую | Красный: перевод и генерация голоса");
+                    mark_left_button(&mode_resp, &mut left_buttons_span);
+                    if mode_resp.clicked() {
                         state.toggle_passthrough();
                     }
 
@@ -237,19 +337,21 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                         egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 128, 140)),
                     );
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                    let rtl_resp = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        // Обычные кнопки темы (с видимой заливкой и подсветкой при наведении),
+                        // просто чуть крупнее прежних.
                         let btn = |ui: &mut egui::Ui, text: &str, w: f32| {
                             ui.add_sized(
-                                [w, 26.0],
+                                [w, 30.0],
                                 egui::Button::new(
                                     egui::RichText::new(text)
-                                        .size(14.5)
-                                        .color(egui::Color32::from_rgb(230, 234, 240)),
+                                        .size(16.0)
+                                        .color(egui::Color32::from_rgb(232, 236, 242)),
                                 ),
                             )
                         };
-                        if btn(ui, "✕", 28.0)
+                        if btn(ui, "✖", 34.0)
                             .on_hover_text("Скрыть окно субтитров (включить снова — в главном окне)")
                             .clicked()
                         {
@@ -258,7 +360,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 let _ = cfg.save();
                             }
                         }
-                        if btn(ui, "A+", 34.0)
+                        if btn(ui, "A+", 44.0)
                             .on_hover_text("Увеличить шрифт субтитров")
                             .clicked()
                         {
@@ -268,7 +370,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 let _ = cfg.save();
                             }
                         }
-                        if btn(ui, "A−", 34.0)
+                        if btn(ui, "A−", 44.0)
                             .on_hover_text("Уменьшить шрифт субтитров")
                             .clicked()
                         {
@@ -278,7 +380,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 let _ = cfg.save();
                             }
                         }
-                        if btn(ui, "Очистить", 82.0)
+                        if btn(ui, "Очистить", 100.0)
                             .on_hover_text("Очистить окно субтитров и сбросить статус ошибки")
                             .clicked()
                         {
@@ -287,17 +389,97 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 if st_msg.starts_with("STT:")
                                     || st_msg.starts_with("LLM:")
                                     || st_msg.starts_with("TTS:")
+                                    || st_msg.starts_with("Templates:")
                                 {
                                     *st_msg = "Готов".to_string();
                                 }
                             }
                         }
+                        // Кнопка Templates разворачивает/сворачивает правую колонку заготовок.
+                        let tpl_btn = if tpl_open {
+                            egui::Button::new(
+                                egui::RichText::new("Templates")
+                                    .size(15.0)
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(34, 139, 87))
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new("Templates")
+                                    .size(15.0)
+                                    .color(egui::Color32::from_rgb(232, 236, 242)),
+                            )
+                        };
+                        if ui
+                            .add_sized([96.0, 30.0], tpl_btn)
+                            .on_hover_text("Заготовки: готовые озвученные фразы (показать/скрыть)")
+                            .clicked()
+                        {
+                            let now_open = match state.config.write() {
+                                Ok(mut cfg) => {
+                                    cfg.subtitles.templates_open = !cfg.subtitles.templates_open;
+                                    let v = cfg.subtitles.templates_open;
+                                    let _ = cfg.save();
+                                    v
+                                }
+                                Err(_) => false,
+                            };
+                            // Расширяем/сужаем окно один раз по клику (не каждый кадр!).
+                            let cur = ctx
+                                .input(|i| i.viewport().inner_rect)
+                                .map(|r| r.size())
+                                .unwrap_or(egui::vec2(680.0, 220.0));
+                            let (new_w, min_w, min_h) = if now_open {
+                                ((cur.x + PANEL_WIDTH).max(680.0), 680.0, 120.0)
+                            } else {
+                                ((cur.x - PANEL_WIDTH).max(360.0), 360.0, 90.0)
+                            };
+                            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                                min_w, min_h,
+                            )));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                                new_w, cur.y,
+                            )));
+                            if let Ok(mut until) = GEOM_SUSPEND_UNTIL.lock() {
+                                *until = Some(Instant::now() + Duration::from_millis(800));
+                            }
+                        }
                     });
+                    right_buttons_left_x = rtl_resp.response.rect.min.x;
                         })
-                    })
-                    .inner;
+                    });
 
-                if header_resp.response.interact(egui::Sense::drag()).dragged() {
+                // Две drag-зоны в свободных местах шапки: слева от первой кнопки
+                // (область статусов) и в промежутке между левыми и правыми кнопками.
+                let mut header_dragged = false;
+                let left_limit = left_buttons_span
+                    .map(|(first, _)| first)
+                    .unwrap_or(right_buttons_left_x);
+                let zone_left_max_x = (left_limit - 3.0).min(header_rect.max.x);
+                if zone_left_max_x - header_rect.min.x > 4.0 {
+                    let rect = egui::Rect::from_min_max(
+                        header_rect.min,
+                        egui::pos2(zone_left_max_x, header_rect.max.y),
+                    );
+                    header_dragged |= ui
+                        .interact(rect, egui::Id::new("subtitle_header_drag_left"), egui::Sense::drag())
+                        .dragged();
+                }
+                let zone_mid_min_x = left_buttons_span
+                    .map(|(_, last)| last + 3.0)
+                    .unwrap_or(header_rect.min.x);
+                let zone_mid_max_x = right_buttons_left_x - 3.0;
+                if zone_mid_max_x - zone_mid_min_x > 4.0 {
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(zone_mid_min_x, header_rect.min.y),
+                        egui::pos2(zone_mid_max_x, header_rect.max.y),
+                    );
+                    header_dragged |= ui
+                        .interact(rect, egui::Id::new("subtitle_header_drag_mid"), egui::Sense::drag())
+                        .dragged();
+                }
+                if header_dragged {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
 
@@ -311,42 +493,48 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     })
                     .unwrap_or_default();
 
-                egui::Frame::none()
-                    .fill(text_bg)
-                    .inner_margin(egui::Margin::same(10.0))
-                    .show(ui, |ui| {
-                        ui.set_min_height(ui.available_height());
-                        egui::ScrollArea::vertical()
-                            .id_salt("subtitle_lines_scroll")
-                            .auto_shrink([false, false])
-                            .stick_to_bottom(true)
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
+                if tpl_open {
+                    // Две колонки: слева живые субтитры, справа панель Templates.
+                    let total_w = ui.available_width();
+                    let col_h = ui.available_height();
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let left_w = (total_w - PANEL_WIDTH - 6.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(left_w, col_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                render_subtitle_text(ui, &lines, text_bg, font_size);
+                            },
+                        );
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(32, 36, 44))
+                            .inner_margin(egui::Margin::same(8.0))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let total = lines.len();
-                                for (idx, line) in lines.iter().enumerate() {
-                                    let is_latest = idx + 1 == total;
-                                    let color = if is_latest {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        egui::Color32::from_rgb(205, 210, 220)
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(line)
-                                                .size(font_size)
-                                                .color(color),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if !is_latest {
-                                        ui.add_space(4.0);
-                                    }
-                                }
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(
+                                        PANEL_WIDTH - 16.0,
+                                        (col_h - 16.0).max(40.0),
+                                    ),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        templates_panel::render_panel(
+                                            ui,
+                                            &state,
+                                            &rt,
+                                            &play_tx,
+                                            templates_ui,
+                                        );
+                                    },
+                                );
                             });
                     });
+                } else {
+                    render_subtitle_text(ui, &lines, text_bg, font_size);
+                }
+
+                // Окно добавления/правки заготовки поверх окна субтитров.
+                templates_panel::render_dialog(ctx, &state, &rt, templates_ui);
 
                 let rect = ctx.screen_rect();
                 let grip_size = 18.0_f32;

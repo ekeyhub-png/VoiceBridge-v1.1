@@ -28,12 +28,12 @@ rate_percent = -5
 
 [subtitles]
 enabled = true
-locked = false
 font_size = 24.0
 bg_opacity = 0.45
 max_lines = 5
 pos = [420.0, 780.0]
 size = [680.0, 220.0]
+templates_open = false   # правая колонка Templates в окне субтитров
 
 [hotkeys]
 toggle_translate = "F8"

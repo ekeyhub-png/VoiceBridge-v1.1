@@ -113,6 +113,9 @@ pub struct SubtitleConfig {
     pub max_lines: usize,
     pub pos: [f32; 2],
     pub size: [f32; 2],
+    /// Открыта ли правая колонка Templates в окне субтитров.
+    #[serde(default)]
+    pub templates_open: bool,
 }
 
 fn default_passthrough_hotkey() -> String {
@@ -192,6 +195,7 @@ impl Default for AppConfig {
                 max_lines: default_subtitle_max_lines(),
                 pos: [420.0, 780.0],
                 size: [680.0, 220.0],
+                templates_open: false,
             },
             hotkeys: HotkeysConfig {
                 toggle_translate: "F8".to_string(),

@@ -55,7 +55,10 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             // --- ШАПКА СТАТУСА ---
             let status = app.state.status_message.read().map(|s| s.clone()).unwrap_or_default();
-            let is_err = status.starts_with("STT:") || status.starts_with("LLM:") || status.starts_with("TTS:");
+            let is_err = status.starts_with("STT:")
+                || status.starts_with("LLM:")
+                || status.starts_with("TTS:")
+                || status.starts_with("Templates:");
             ui.horizontal(|ui| {
                 let lat = app.state.last_latency_sec.read().map(|v| *v).unwrap_or(0.0);
                 if is_err {
