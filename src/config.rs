@@ -215,17 +215,38 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn load() -> Self {
+    pub fn load_with_warning() -> (Self, Option<String>) {
         if Path::new(CONFIG_PATH).exists() {
-            if let Ok(text) = fs::read_to_string(CONFIG_PATH) {
-                if let Ok(cfg) = toml::from_str::<AppConfig>(&text) {
-                    return cfg;
+            match fs::read_to_string(CONFIG_PATH) {
+                Ok(text) => match toml::from_str::<AppConfig>(&text) {
+                    Ok(cfg) => return (cfg, None),
+                    Err(e) => {
+                        let backup = format!("{}.bak", CONFIG_PATH);
+                        let _ = fs::copy(CONFIG_PATH, &backup);
+                        return (
+                            Self::default(),
+                            Some(format!(
+                                "config.toml не прочитан ({}) — копия сохранена в {}",
+                                e, backup
+                            )),
+                        );
+                    }
+                },
+                Err(e) => {
+                    return (
+                        Self::default(),
+                        Some(format!("Не удалось прочитать config.toml: {}", e)),
+                    );
                 }
             }
         }
         let cfg = Self::default();
         let _ = cfg.save();
-        cfg
+        (cfg, None)
+    }
+
+    pub fn load() -> Self {
+        Self::load_with_warning().0
     }
 
     pub fn save(&self) -> anyhow::Result<()> {

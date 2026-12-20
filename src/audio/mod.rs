@@ -128,20 +128,38 @@ pub fn encode_ogg_vorbis(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
     use std::num::{NonZeroU32, NonZeroU8};
     use vorbis_rs::VorbisEncoderBuilder;
 
+    if samples.is_empty() {
+        return Err(anyhow::anyhow!("Пустой аудиобуфер"));
+    }
     let sr = NonZeroU32::new(sample_rate)
         .ok_or_else(|| anyhow::anyhow!("Некорректная частота дискретизации"))?;
     let ch = NonZeroU8::new(1).unwrap();
 
+    let clean: Vec<f32> = samples
+        .iter()
+        .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+        .collect();
+
     let mut ogg_buf = Vec::new();
     let mut encoder = VorbisEncoderBuilder::new(sr, ch, &mut ogg_buf)?.build()?;
-    encoder.encode_audio_block(&[samples])?;
+    for chunk in clean.chunks(4096) {
+        encoder.encode_audio_block(&[chunk])?;
+    }
     encoder.finish()?;
     Ok(ogg_buf)
 }
 
+fn calc_rms(mono: &[f32]) -> f32 {
+    if mono.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = mono.iter().map(|&s| s * s).sum();
+    (sum_sq / mono.len() as f32).sqrt()
+}
+
 /// Фоновый поток захвата микрофона:
-/// - в режиме «Перехват» шлёт сырой звук напрямую в VB-Cable (минуя STT/LLM/TTS)
-/// - в обычном режиме работает VAD (нарезка фраз по паузе тишины)
+/// - в режиме «Перехват / Прямой микрофон» шлёт сырой звук напрямую в VB-Cable (минуя STT/LLM/TTS)
+/// - в режиме «Генерация» работает VAD (нарезка фраз по паузе тишины, не дольше 12 с подряд)
 pub fn spawn_mic_listener(
     state: Arc<SharedState>,
     phrase_tx: mpsc::Sender<Vec<u8>>,
@@ -167,124 +185,228 @@ pub fn spawn_mic_listener(
         };
 
         let Some(device) = device else {
+            state.set_mic_status("Нет микрофона");
             std::thread::sleep(std::time::Duration::from_secs(2));
             continue;
         };
 
-        let Ok(config) = device.default_input_config() else {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            continue;
+        let supported = match device.default_input_config() {
+            Ok(c) => c,
+            Err(e) => {
+                state.set_mic_status(&format!("Ошибка формата микр: {}", e));
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
         };
 
-        let sample_rate = config.sample_rate().0;
-        let channels = config.channels() as usize;
-        let state_cb = state.clone();
-        let tx_cb = phrase_tx.clone();
-        let pass_cb = passthrough_tx.clone();
+        let sample_format = supported.sample_format();
+        let sample_rate = supported.sample_rate().0;
+        let channels = supported.channels() as usize;
+        let stream_cfg: rodio::cpal::StreamConfig = supported.into();
 
-        let mut buffer: Vec<f32> = Vec::new();
-        let mut speaking = false;
-        let mut silence_frames: usize = 0;
-        let mut voiced_frames: usize = 0;
+        struct MicVad {
+            state: Arc<SharedState>,
+            tx: mpsc::Sender<Vec<u8>>,
+            pass_tx: std_mpsc::SyncSender<(u32, Vec<f32>)>,
+            sample_rate: u32,
+            buffer: Vec<f32>,
+            speaking: bool,
+            silence_frames: usize,
+            voiced_frames: usize,
+        }
 
-        let stream = device.build_input_stream(
-            &config.into(),
-            move |data: &[f32], _| {
-                let mut sum_sq = 0.0f32;
-                let mut mono_chunk = Vec::with_capacity(data.len() / channels.max(1));
-                for frame in data.chunks(channels.max(1)) {
-                    let s = frame[0];
-                    sum_sq += s * s;
-                    mono_chunk.push(s);
+        impl MicVad {
+            fn reset(&mut self) {
+                self.buffer.clear();
+                self.speaking = false;
+                self.silence_frames = 0;
+                self.voiced_frames = 0;
+            }
+
+            fn send_phrase(&mut self, queue_limit: usize) {
+                let current_q = self.state.queue_count.load(Ordering::SeqCst);
+                if current_q >= queue_limit {
+                    self.state.set_mic_status(&format!(
+                        "Очередь заполнена ({}/{})",
+                        current_q, queue_limit
+                    ));
+                    return;
                 }
-                let rms = (sum_sq / mono_chunk.len().max(1) as f32).sqrt();
-                if let Ok(mut lvl) = state_cb.mic_level.write() {
+                match encode_ogg_vorbis(&self.buffer, self.sample_rate) {
+                    Ok(ogg) => match self.tx.try_send(ogg) {
+                        Ok(()) => {
+                            let n = self.state.mic_sent_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            self.state.set_mic_status(&format!("Отправлен запрос #{}", n));
+                        }
+                        Err(e) => {
+                            self.state.set_mic_status(&format!("Канал занят: {}", e));
+                        }
+                    },
+                    Err(e) => {
+                        self.state.set_mic_status(&format!("Ошибка OGG: {}", e));
+                    }
+                }
+            }
+
+            fn process(&mut self, mono_chunk: Vec<f32>) {
+                let rms = calc_rms(&mono_chunk);
+                if let Ok(mut lvl) = self.state.mic_level.write() {
                     *lvl = (rms * 5.0).min(1.0);
                 }
 
-                // Режим «Мьют»: полностью глушим микрофон
-                if state_cb.muted.load(Ordering::Relaxed) {
-                    buffer.clear();
-                    speaking = false;
-                    silence_frames = 0;
-                    voiced_frames = 0;
-                    if let Ok(mut lvl) = state_cb.mic_level.write() {
+                if self.state.muted.load(Ordering::Relaxed) {
+                    self.reset();
+                    if let Ok(mut lvl) = self.state.mic_level.write() {
                         *lvl = 0.0;
                     }
+                    self.state.set_mic_status("Мьют");
                     return;
                 }
 
-                // Режим «Перехват»: напрямую гоним сырой звук в VB-Cable без перевода
-                if state_cb.passthrough_active.load(Ordering::Relaxed) {
-                    buffer.clear();
-                    speaking = false;
-                    silence_frames = 0;
-                    voiced_frames = 0;
-                    let _ = pass_cb.try_send((sample_rate, mono_chunk));
+                if self.state.passthrough_active.load(Ordering::Relaxed) {
+                    self.reset();
+                    self.state.set_mic_status("Прямой микрофон (без API)");
+                    let _ = self.pass_tx.try_send((self.sample_rate, mono_chunk));
                     return;
                 }
 
-                if !state_cb.translate_enabled.load(Ordering::Relaxed) {
-                    buffer.clear();
-                    speaking = false;
-                    silence_frames = 0;
-                    voiced_frames = 0;
+                if !self.state.translate_enabled.load(Ordering::Relaxed) {
+                    self.reset();
+                    self.state
+                        .set_mic_status("Выкл — включите «Перевод: ВКЛ»");
                     return;
                 }
 
-                let (threshold, pause_ms, queue_limit) = state_cb
+                let (threshold, pause_ms, queue_limit) = self
+                    .state
                     .config
                     .read()
-                    .map(|c| (c.audio.vad_threshold, c.audio.vad_pause_ms, c.audio.queue_limit))
-                    .unwrap_or((0.035, 350, 3));
+                    .map(|c| {
+                        (
+                            c.audio.vad_threshold.clamp(0.002, 0.2),
+                            c.audio.vad_pause_ms.clamp(150, 3000),
+                            c.audio.queue_limit.clamp(1, 8),
+                        )
+                    })
+                    .unwrap_or((0.035, 700, 3));
 
-                let pause_samples = (sample_rate as usize * pause_ms as usize) / 1000;
-                // Минимум 220 мс реального голоса выше порога — отсекает одиночные клики клавиатуры и мыши
-                let min_voiced_samples = (sample_rate as usize * 250) / 1000;
+                let pause_samples = (self.sample_rate as usize * pause_ms as usize) / 1000;
+                let min_voiced_samples = (self.sample_rate as usize * 250) / 1000;
+                let max_phrase_samples = self.sample_rate as usize * 12;
 
                 if rms >= threshold {
-                    speaking = true;
-                    silence_frames = 0;
-                    voiced_frames += mono_chunk.len();
-                    buffer.extend_from_slice(&mono_chunk);
-                } else if speaking {
-                    buffer.extend_from_slice(&mono_chunk);
-                    silence_frames += mono_chunk.len();
-                    if silence_frames >= pause_samples {
-                        speaking = false;
-                        silence_frames = 0;
-                        if voiced_frames >= min_voiced_samples {
-                            let current_q = state_cb.queue_count.load(Ordering::SeqCst);
-                            if current_q < queue_limit {
-                                if let Ok(ogg) = encode_ogg_vorbis(&buffer, sample_rate) {
-                                    let _ = tx_cb.try_send(ogg);
-                                }
-                            }
+                    self.speaking = true;
+                    self.silence_frames = 0;
+                    self.voiced_frames += mono_chunk.len();
+                    self.buffer.extend_from_slice(&mono_chunk);
+                    self.state.set_mic_status("Запись речи...");
+                    if self.buffer.len() >= max_phrase_samples {
+                        if self.voiced_frames >= min_voiced_samples {
+                            self.send_phrase(queue_limit);
                         }
-                        voiced_frames = 0;
-                        buffer.clear();
+                        self.reset();
                     }
-                }
-            },
-            |err| tracing::error!("Audio input error: {}", err),
-            None,
-        );
-
-        if let Ok(stream) = stream {
-            let _ = stream.play();
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                let current_mic = state
-                    .config
-                    .read()
-                    .map(|c| c.audio.input_device.clone())
-                    .unwrap_or_default();
-                if current_mic != selected_mic {
-                    break;
+                } else if self.speaking {
+                    self.buffer.extend_from_slice(&mono_chunk);
+                    self.silence_frames += mono_chunk.len();
+                    if self.silence_frames >= pause_samples {
+                        if self.voiced_frames >= min_voiced_samples {
+                            self.send_phrase(queue_limit);
+                        } else {
+                            self.state.set_mic_status("Короткий шум отброшен");
+                        }
+                        self.reset();
+                    } else {
+                        self.state.set_mic_status("Пауза перед отправкой...");
+                    }
+                } else {
+                    self.state
+                        .set_mic_status(&format!("Тише порога ({:.3})", threshold));
                 }
             }
-        } else {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+
+        let mut vad = MicVad {
+            state: state.clone(),
+            tx: phrase_tx.clone(),
+            pass_tx: passthrough_tx.clone(),
+            sample_rate,
+            buffer: Vec::new(),
+            speaking: false,
+            silence_frames: 0,
+            voiced_frames: 0,
+        };
+        let err_state = state.clone();
+        let err_cb = move |err: rodio::cpal::StreamError| {
+            err_state.set_mic_status(&format!("Ошибка микр: {}", err));
+            tracing::error!("Audio input error: {}", err);
+        };
+
+        let ch = channels.max(1);
+        let stream_res = match sample_format {
+            rodio::cpal::SampleFormat::F32 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[f32], _| {
+                    let mono: Vec<f32> = data.chunks(ch).map(|f| f[0]).collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            rodio::cpal::SampleFormat::I16 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[i16], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(ch)
+                        .map(|f| f[0] as f32 / i16::MAX as f32)
+                        .collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            rodio::cpal::SampleFormat::U16 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[u16], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(ch)
+                        .map(|f| (f[0] as f32 - 32768.0) / 32768.0)
+                        .collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            other => {
+                state.set_mic_status(&format!("Формат не поддерживается: {:?}", other));
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+        };
+
+        match stream_res {
+            Ok(stream) => {
+                if let Err(e) = stream.play() {
+                    state.set_mic_status(&format!("Не запустился микр: {}", e));
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    continue;
+                }
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let current_mic = state
+                        .config
+                        .read()
+                        .map(|c| c.audio.input_device.clone())
+                        .unwrap_or_default();
+                    if current_mic != selected_mic {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                state.set_mic_status(&format!("Не открылся микр: {}", e));
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
         }
     });
 }
@@ -315,30 +437,68 @@ pub fn spawn_loopback_listener(
         };
 
         let Some(device) = device else {
+            state.set_sub_status("Нет устройства вывода");
             std::thread::sleep(std::time::Duration::from_secs(2));
             continue;
         };
 
-        let Ok(config) = device.default_output_config() else {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            continue;
+        let supported = match device.default_output_config() {
+            Ok(c) => c,
+            Err(e) => {
+                state.set_sub_status(&format!("Ошибка формата вывода: {}", e));
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
         };
 
-        let sample_rate = config.sample_rate().0;
-        let channels = config.channels() as usize;
-        let state_cb = state.clone();
-        let tx_cb = incoming_tx.clone();
+        let sample_format = supported.sample_format();
+        let sample_rate = supported.sample_rate().0;
+        let channels = supported.channels() as usize;
+        let stream_cfg: rodio::cpal::StreamConfig = supported.into();
 
-        let mut buffer: Vec<f32> = Vec::new();
-        let mut speaking = false;
-        let mut silence_frames: usize = 0;
-        let mut voiced_frames: usize = 0;
+        struct LoopbackVad {
+            state: Arc<SharedState>,
+            tx: mpsc::Sender<Vec<u8>>,
+            sample_rate: u32,
+            buffer: Vec<f32>,
+            speaking: bool,
+            silence_frames: usize,
+            voiced_frames: usize,
+        }
 
-        // На Windows WASAPI вызов build_input_stream на output-устройстве открывает Loopback-захват
-        let stream = device.build_input_stream(
-            &config.into(),
-            move |data: &[f32], _| {
-                let (subs_enabled, threshold, pause_ms, max_sec) = state_cb
+        impl LoopbackVad {
+            fn reset(&mut self) {
+                self.buffer.clear();
+                self.speaking = false;
+                self.silence_frames = 0;
+                self.voiced_frames = 0;
+            }
+
+            fn send_phrase(&mut self) {
+                match encode_ogg_vorbis(&self.buffer, self.sample_rate) {
+                    Ok(ogg) => match self.tx.try_send(ogg) {
+                        Ok(()) => {
+                            let n = self
+                                .state
+                                .loopback_sent_count
+                                .fetch_add(1, Ordering::Relaxed)
+                                + 1;
+                            self.state
+                                .set_sub_status(&format!("В очереди/API #{}", n));
+                        }
+                        Err(e) => {
+                            self.state.set_sub_status(&format!("Канал занят: {}", e));
+                        }
+                    },
+                    Err(e) => {
+                        self.state.set_sub_status(&format!("Ошибка OGG: {}", e));
+                    }
+                }
+            }
+
+            fn process(&mut self, mono_chunk: Vec<f32>) {
+                let (subs_enabled, threshold, pause_ms, max_sec) = self
+                    .state
                     .config
                     .read()
                     .map(|c| {
@@ -352,87 +512,150 @@ pub fn spawn_loopback_listener(
                     .unwrap_or((false, 0.015, 700, 10));
 
                 if !subs_enabled {
-                    buffer.clear();
-                    speaking = false;
-                    silence_frames = 0;
-                    voiced_frames = 0;
-                    if let Ok(mut lvl) = state_cb.loopback_level.write() {
+                    self.reset();
+                    if let Ok(mut lvl) = self.state.loopback_level.write() {
                         *lvl = 0.0;
                     }
+                    self.state.set_sub_status("Субтитры выкл");
                     return;
                 }
 
-                let ch = channels.max(1);
-                let mut sum_sq = 0.0f32;
-                let mut mono_chunk = Vec::with_capacity(data.len() / ch);
-                for frame in data.chunks(ch) {
-                    let s: f32 = frame.iter().copied().sum::<f32>() / ch as f32;
-                    sum_sq += s * s;
-                    mono_chunk.push(s);
-                }
-                let rms = (sum_sq / mono_chunk.len().max(1) as f32).sqrt();
-                if let Ok(mut lvl) = state_cb.loopback_level.write() {
+                let rms = calc_rms(&mono_chunk);
+                if let Ok(mut lvl) = self.state.loopback_level.write() {
                     *lvl = (rms * 5.0).min(1.0);
                 }
 
-                let pause_samples = (sample_rate as usize * pause_ms as usize) / 1000;
-                let min_voiced_samples = (sample_rate as usize * 200) / 1000;
-                let max_phrase_samples = sample_rate as usize * max_sec as usize;
+                let pause_samples = (self.sample_rate as usize * pause_ms as usize) / 1000;
+                let min_voiced_samples = (self.sample_rate as usize * 200) / 1000;
+                let max_phrase_samples = self.sample_rate as usize * max_sec as usize;
 
                 if rms >= threshold {
-                    speaking = true;
-                    silence_frames = 0;
-                    voiced_frames += mono_chunk.len();
-                    buffer.extend_from_slice(&mono_chunk);
-                    if buffer.len() >= max_phrase_samples {
-                        if voiced_frames >= min_voiced_samples {
-                            if let Ok(ogg) = encode_ogg_vorbis(&buffer, sample_rate) {
-                                let _ = tx_cb.try_send(ogg);
-                            }
+                    self.speaking = true;
+                    self.silence_frames = 0;
+                    self.voiced_frames += mono_chunk.len();
+                    self.buffer.extend_from_slice(&mono_chunk);
+                    self.state.set_sub_status("Запись собеседника...");
+                    if self.buffer.len() >= max_phrase_samples {
+                        if self.voiced_frames >= min_voiced_samples {
+                            self.send_phrase();
                         }
-                        buffer.clear();
-                        voiced_frames = 0;
-                        silence_frames = 0;
-                        speaking = false;
+                        self.reset();
                     }
-                } else if speaking {
-                    buffer.extend_from_slice(&mono_chunk);
-                    silence_frames += mono_chunk.len();
-                    if silence_frames >= pause_samples {
-                        speaking = false;
-                        silence_frames = 0;
-                        if voiced_frames >= min_voiced_samples {
-                            if let Ok(ogg) = encode_ogg_vorbis(&buffer, sample_rate) {
-                                let _ = tx_cb.try_send(ogg);
-                            }
+                } else if self.speaking {
+                    self.buffer.extend_from_slice(&mono_chunk);
+                    self.silence_frames += mono_chunk.len();
+                    if self.silence_frames >= pause_samples {
+                        if self.voiced_frames >= min_voiced_samples {
+                            self.send_phrase();
+                        } else {
+                            self.state.set_sub_status("Короткий звук отброшен");
                         }
-                        voiced_frames = 0;
-                        buffer.clear();
+                        self.reset();
+                    } else {
+                        self.state.set_sub_status("Пауза перед отправкой...");
                     }
+                } else {
+                    self.state
+                        .set_sub_status(&format!("Тише порога ({:.3})", threshold));
                 }
-            },
-            |err| tracing::error!("Loopback audio error: {}", err),
-            None,
-        );
+            }
+        }
 
-        if let Ok(stream) = stream {
-            let _ = stream.play();
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                let current_dev = state
-                    .config
-                    .read()
-                    .map(|c| c.audio.loopback_device.clone())
-                    .unwrap_or_default();
-                if current_dev != selected_dev {
-                    break;
+        let mut vad = LoopbackVad {
+            state: state.clone(),
+            tx: incoming_tx.clone(),
+            sample_rate,
+            buffer: Vec::new(),
+            speaking: false,
+            silence_frames: 0,
+            voiced_frames: 0,
+        };
+        let err_state = state.clone();
+        let err_cb = move |err: rodio::cpal::StreamError| {
+            err_state.set_sub_status(&format!("Ошибка Loopback: {}", err));
+            tracing::error!("Loopback audio error: {}", err);
+        };
+
+        let ch = channels.max(1);
+        let stream_res = match sample_format {
+            rodio::cpal::SampleFormat::F32 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[f32], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(ch)
+                        .map(|f| f.iter().copied().sum::<f32>() / ch as f32)
+                        .collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            rodio::cpal::SampleFormat::I16 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[i16], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(ch)
+                        .map(|f| {
+                            let s: f32 = f.iter().map(|&v| v as f32 / i16::MAX as f32).sum();
+                            s / ch as f32
+                        })
+                        .collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            rodio::cpal::SampleFormat::U16 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[u16], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(ch)
+                        .map(|f| {
+                            let s: f32 = f
+                                .iter()
+                                .map(|&v| (v as f32 - 32768.0) / 32768.0)
+                                .sum();
+                            s / ch as f32
+                        })
+                        .collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            other => {
+                state.set_sub_status(&format!("Формат не поддерживается: {:?}", other));
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+        };
+
+        match stream_res {
+            Ok(stream) => {
+                if let Err(e) = stream.play() {
+                    state.set_sub_status(&format!("Не запустился Loopback: {}", e));
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    continue;
+                }
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let current_dev = state
+                        .config
+                        .read()
+                        .map(|c| c.audio.loopback_device.clone())
+                        .unwrap_or_default();
+                    if current_dev != selected_dev {
+                        break;
+                    }
                 }
             }
-        } else {
-            if let Ok(mut lvl) = state.loopback_level.write() {
-                *lvl = 0.0;
+            Err(e) => {
+                if let Ok(mut lvl) = state.loopback_level.write() {
+                    *lvl = 0.0;
+                }
+                state.set_sub_status(&format!("Не открылся Loopback: {}", e));
+                std::thread::sleep(std::time::Duration::from_secs(3));
             }
-            std::thread::sleep(std::time::Duration::from_secs(3));
         }
     });
 }

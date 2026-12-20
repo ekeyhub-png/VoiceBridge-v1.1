@@ -23,8 +23,13 @@ fn main() -> eframe::Result<()> {
         .build()
         .expect("Failed to create Tokio runtime");
 
-    let cfg = AppConfig::load();
+    let (cfg, cfg_warn) = AppConfig::load_with_warning();
     let state = SharedState::new(cfg);
+    if let Some(w) = cfg_warn {
+        if let Ok(mut m) = state.status_message.write() {
+            *m = format!("LLM: {}", w);
+        }
+    }
 
     // Первичное сканирование аудиоустройств
     let (ins, outs) = list_audio_devices();
@@ -57,9 +62,18 @@ fn main() -> eframe::Result<()> {
             if !cfg.subtitles.enabled {
                 continue;
             }
-            if let Ok(ru_sub) = translate_incoming_audio_gemini(&cfg, ogg_bytes).await {
-                if !ru_sub.is_empty() {
-                    state_in.push_subtitle(ru_sub);
+            match translate_incoming_audio_gemini(&cfg, ogg_bytes).await {
+                Ok(ru_sub) => {
+                    if !ru_sub.is_empty() {
+                        state_in.push_subtitle(ru_sub);
+                        state_in.set_sub_status("API OK");
+                    } else {
+                        state_in.set_sub_status("API OK (не речь / шум)");
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("Ошибка API: {}", e);
+                    state_in.set_sub_status(&msg);
                 }
             }
         }
@@ -70,6 +84,7 @@ fn main() -> eframe::Result<()> {
     rt.spawn(async move {
         while let Some((mp3_bytes, speed)) = play_rx.recv().await {
             if state_play.reset_signal.load(Ordering::SeqCst) {
+                state_play.finish_failed_item();
                 continue;
             }
             if let Ok(mut r) = state_play.routing.write() {
@@ -183,16 +198,18 @@ fn main() -> eframe::Result<()> {
                 r.tts = StageStatus::Active;
             }
 
-            // 3. Edge TTS (с фоллбэком на Google TTS + локальная регулировка скорости/тона)
-            match synthesize_edge_tts_with_diag(
+            // 3. TTS (локальный Kokoro или Edge TTS с фоллбэком на Google TTS)
+            state_net.tts_generating.store(true, Ordering::SeqCst);
+            let tts_res = synthesize_edge_tts_with_diag(
                 &cfg,
                 &en_text,
                 &cfg.tts.voice,
                 cfg.tts.pitch_hz,
                 cfg.tts.rate_percent,
             )
-            .await
-            {
+            .await;
+            state_net.tts_generating.store(false, Ordering::SeqCst);
+            match tts_res {
                 Ok((mp3, fallback_err)) => {
                     // Если сработал Google TTS, применяем скорость и pitch локально через rodio::Sink::set_speed
                     let speed = if fallback_err.is_some() {
@@ -227,7 +244,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VoiceBridge v1.26")
+            .with_title("VoiceBridge v1.27")
             .with_transparent(true)
             .with_inner_size([380.0, 620.0])
             .with_min_inner_size([340.0, 500.0]),

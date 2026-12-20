@@ -77,14 +77,16 @@ pub fn build_http_client(cfg: &AppConfig) -> Result<Client> {
 
 use std::sync::RwLock;
 
-static CACHED_GEMINI_MODELS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static CACHED_GEMINI_MODELS: RwLock<Vec<(String, Vec<String>)>> = RwLock::new(Vec::new());
 
-/// Автоматически запрашивает у Google AI Studio список актуальных моделей для этого ключа,
+/// Автоматически запрашивает у Google AI Studio список актуальных моделей для конкретного ключа,
 /// чтобы не зависеть от устаревших названий (404 Not Found).
 async fn discover_gemini_flash_models(client: &Client, api_key: &str) -> Vec<String> {
     if let Ok(guard) = CACHED_GEMINI_MODELS.read() {
-        if !guard.is_empty() {
-            return guard.clone();
+        if let Some((_, list)) = guard.iter().find(|(k, _)| k == api_key) {
+            if !list.is_empty() {
+                return list.clone();
+            }
         }
     }
 
@@ -141,7 +143,8 @@ async fn discover_gemini_flash_models(client: &Client, api_key: &str) -> Vec<Str
             "gemini-2.5-flash".to_string(),
         ];
     } else if let Ok(mut guard) = CACHED_GEMINI_MODELS.write() {
-        *guard = found.clone();
+        guard.retain(|(k, _)| k != api_key);
+        guard.push((api_key.to_string(), found.clone()));
     }
 
     found
@@ -303,7 +306,7 @@ pub async fn transcribe_groq(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) ->
     }
     let client = build_http_client(cfg)?;
     let part = reqwest::multipart::Part::bytes(wav_bytes)
-        .file_name("audio.wav")
+        .file_name("speech.ogg")
         .mime_str("audio/ogg")?;
 
     let form = reqwest::multipart::Form::new()
@@ -536,8 +539,8 @@ pub async fn synthesize_edge_tts_with_diag(
             cfg.tts.local_tts_url.trim(),
             text,
             local_voice,
-            pitch_hz,
             rate_percent,
+            pitch_hz,
         )
         .await
         {

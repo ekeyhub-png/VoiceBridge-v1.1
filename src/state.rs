@@ -40,8 +40,13 @@ pub struct SharedState {
     pub translate_enabled: AtomicBool,
     pub passthrough_active: AtomicBool,
     pub muted: AtomicBool,
+    pub tts_generating: AtomicBool,
     pub mic_level: RwLock<f32>,
     pub loopback_level: RwLock<f32>,
+    pub mic_sent_count: AtomicUsize,
+    pub loopback_sent_count: AtomicUsize,
+    pub mic_status: RwLock<String>,
+    pub sub_status: RwLock<String>,
     pub last_latency_sec: RwLock<f32>,
     pub routing: RwLock<RoutingState>,
     pub queue_count: AtomicUsize,
@@ -61,8 +66,13 @@ impl SharedState {
             translate_enabled: AtomicBool::new(false),
             passthrough_active: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            tts_generating: AtomicBool::new(false),
             mic_level: RwLock::new(0.0),
             loopback_level: RwLock::new(0.0),
+            mic_sent_count: AtomicUsize::new(0),
+            loopback_sent_count: AtomicUsize::new(0),
+            mic_status: RwLock::new("Ожидание".to_string()),
+            sub_status: RwLock::new("Ожидание".to_string()),
             last_latency_sec: RwLock::new(0.0),
             routing: RwLock::new(RoutingState::default()),
             queue_count: AtomicUsize::new(0),
@@ -78,6 +88,7 @@ impl SharedState {
 
     pub fn trigger_reset(&self) {
         self.reset_signal.store(true, Ordering::SeqCst);
+        self.tts_generating.store(false, Ordering::SeqCst);
         self.queue_count.store(0, Ordering::SeqCst);
         if let Ok(mut r) = self.routing.write() {
             *r = RoutingState::default();
@@ -100,9 +111,9 @@ impl SharedState {
         }
         if let Ok(mut msg) = self.status_message.write() {
             *msg = if now_active {
-                "Перехват (живой микрофон)".to_string()
+                "Прямой микрофон".to_string()
             } else {
-                "Захват голоса (перевод)".to_string()
+                "Генерация голоса".to_string()
             };
         }
         now_active
@@ -179,6 +190,15 @@ impl SharedState {
                 *sub = lines.iter().cloned().collect::<Vec<_>>().join("\n");
             }
         }
+    }
+
+
+    pub fn set_mic_status(&self, msg: &str) {
+        set_rw_string_if_changed(&self.mic_status, msg);
+    }
+
+    pub fn set_sub_status(&self, msg: &str) {
+        set_rw_string_if_changed(&self.sub_status, msg);
     }
 
     pub fn clear_subtitles(&self) {
@@ -266,4 +286,15 @@ pub fn split_into_sentences(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn set_rw_string_if_changed(lock: &RwLock<String>, new_val: &str) {
+    if let Ok(cur) = lock.read() {
+        if cur.as_str() == new_val {
+            return;
+        }
+    }
+    if let Ok(mut cur) = lock.write() {
+        *cur = new_val.to_string();
+    }
 }

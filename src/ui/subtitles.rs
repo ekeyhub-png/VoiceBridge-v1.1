@@ -155,7 +155,15 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     }
 
                     let pass_on = state.passthrough_active.load(Ordering::Relaxed);
-                    let mode_btn = if pass_on {
+                    let tts_gen = state.tts_generating.load(Ordering::Relaxed);
+                    let mode_btn = if tts_gen {
+                        egui::Button::new(
+                            egui::RichText::new("Генерация...")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(220, 38, 38))
+                    } else if pass_on {
                         egui::Button::new(
                             egui::RichText::new("Перехват")
                                 .color(egui::Color32::WHITE)
@@ -164,7 +172,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                         .fill(egui::Color32::from_rgb(22, 163, 74))
                     } else {
                         egui::Button::new(
-                            egui::RichText::new("Захват голоса")
+                            egui::RichText::new("Генерация")
                                 .color(egui::Color32::WHITE)
                                 .strong(),
                         )
@@ -172,7 +180,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     };
                     if ui
                         .add(mode_btn)
-                        .on_hover_text("Зелёный: голос напрямую в VB-Cable | Красный: захват голоса на перевод")
+                        .on_hover_text("Зелёный: живой микрофон напрямую | Красный: перевод и генерация голоса")
                         .clicked()
                     {
                         state.toggle_passthrough();

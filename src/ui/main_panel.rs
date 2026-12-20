@@ -60,36 +60,92 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), &status);
             }
 
-            // Индикаторы уровней: сверху мой микрофон (зелёный), снизу собеседник / системный звук (красный)
+            // Индикаторы уровней: сверху мой микрофон (зелёный), снизу собеседник (красный)
+            // Белая риска показывает текущий порог срабатывания VAD
+            let (vad_thr, loop_thr) = app
+                .state
+                .config
+                .read()
+                .map(|c| {
+                    (
+                        c.audio.vad_threshold.clamp(0.002, 0.2),
+                        c.audio.loopback_threshold.clamp(0.002, 0.2),
+                    )
+                })
+                .unwrap_or((0.035, 0.015));
             let pass_on = app.state.passthrough_active.load(Ordering::Relaxed);
+            let tts_gen = app.state.tts_generating.load(Ordering::Relaxed);
+            let translate_on = app.state.translate_enabled.load(Ordering::Relaxed);
             let lvl = app.state.mic_level.read().map(|v| *v).unwrap_or(0.0);
             let loop_lvl = app.state.loopback_level.read().map(|v| *v).unwrap_or(0.0);
-            ui.add(
+
+            let mic_resp = ui.add(
                 egui::ProgressBar::new(lvl)
                     .desired_height(6.0)
                     .fill(egui::Color32::from_rgb(34, 197, 94)),
             );
+            let mic_thr_x = mic_resp.rect.min.x + mic_resp.rect.width() * (vad_thr * 5.0).clamp(0.0, 1.0);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(mic_thr_x, mic_resp.rect.min.y),
+                    egui::pos2(mic_thr_x, mic_resp.rect.max.y),
+                ],
+                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+            );
             ui.add_space(2.0);
-            ui.add(
+            let loop_resp = ui.add(
                 egui::ProgressBar::new(loop_lvl)
                     .desired_height(6.0)
                     .fill(egui::Color32::from_rgb(239, 68, 68)),
             );
+            let loop_thr_x = loop_resp.rect.min.x + loop_resp.rect.width() * (loop_thr * 5.0).clamp(0.0, 1.0);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(loop_thr_x, loop_resp.rect.min.y),
+                    egui::pos2(loop_thr_x, loop_resp.rect.max.y),
+                ],
+                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+            );
             ui.add_space(4.0);
-            let pass_btn = if pass_on {
+            let pass_btn = if tts_gen {
                 egui::Button::new(
-                    egui::RichText::new("● Перехват активен (живой голос в эфире)")
+                    egui::RichText::new("● Генерация голоса...")
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                )
+                .fill(egui::Color32::from_rgb(220, 38, 38))
+            } else if pass_on {
+                egui::Button::new(
+                    egui::RichText::new("● Прямой микрофон (без перевода)")
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                )
+                .fill(egui::Color32::from_rgb(22, 163, 74))
+            } else if translate_on {
+                egui::Button::new(
+                    egui::RichText::new("● Генерация голоса (клик — прямой микр)")
                         .color(egui::Color32::WHITE)
                         .strong(),
                 )
                 .fill(egui::Color32::from_rgb(220, 38, 38))
             } else {
-                egui::Button::new("Перехват (живой микрофон без перевода)")
+                egui::Button::new(
+                    egui::RichText::new("Генерация голоса (включи «Перевод: ВКЛ»)")
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(75, 85, 99))
             };
             if ui.add_sized([ui.available_width(), 26.0], pass_btn).clicked() {
                 app.state.toggle_passthrough();
             }
-            ui.add_space(8.0);
+            let mic_st = app.state.mic_status.read().map(|s| s.clone()).unwrap_or_default();
+            let mic_sent = app.state.mic_sent_count.load(Ordering::Relaxed);
+            ui.label(
+                egui::RichText::new(format!("Микр (отпр: {}): {}", mic_sent, mic_st))
+                    .small()
+                    .color(egui::Color32::from_rgb(170, 178, 190)),
+            );
+            ui.add_space(6.0);
 
             let mut cfg_changed = false;
             if let Ok(mut cfg) = app.state.config.write() {
@@ -212,15 +268,17 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                                 *m = "Тест Edge TTS...".to_string();
                             }
                             app.rt.spawn(async move {
-                                match synthesize_edge_tts_with_diag(
+                                st.tts_generating.store(true, Ordering::SeqCst);
+                                let test_res = synthesize_edge_tts_with_diag(
                                     &cfg_clone,
                                     "Design is where imagination takes shape into reality.",
                                     &voice,
                                     pitch,
                                     rate,
                                 )
-                                .await
-                                {
+                                .await;
+                                st.tts_generating.store(false, Ordering::SeqCst);
+                                match test_res {
                                     Ok((mp3, None)) => {
                                         if let Ok(mut m) = st.status_message.write() {
                                             *m = if cfg_clone.tts.use_local_tts { format!("Kokoro OK ({})", cfg_clone.tts.local_tts_voice) } else { format!("Edge TTS OK ({})", voice) };
@@ -366,6 +424,18 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                             cfg_changed = true;
                         }
                     });
+                    let sub_st = app.state.sub_status.read().map(|s| s.clone()).unwrap_or_default();
+                    let sub_sent = app.state.loopback_sent_count.load(Ordering::Relaxed);
+                    let sub_color = if sub_st.starts_with("Ошибка") || sub_st.starts_with("Не ") || sub_st.starts_with("Нет ") {
+                        egui::Color32::from_rgb(248, 113, 113)
+                    } else {
+                        egui::Color32::from_rgb(170, 178, 190)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Субтитры (отпр: {}): {}", sub_sent, sub_st))
+                            .small()
+                            .color(sub_color),
+                    );
                 });
 
                 if cfg_changed {
