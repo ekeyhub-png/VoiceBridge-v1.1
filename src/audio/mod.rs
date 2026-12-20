@@ -2,6 +2,7 @@ use crate::state::SharedState;
 use anyhow::Result;
 use rodio::buffer::SamplesBuffer;
 use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
@@ -149,6 +150,38 @@ pub fn encode_ogg_vorbis(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
     Ok(ogg_buf)
 }
 
+/// Нормализация тихой речи + кодирование f32 (mono) в OGG Vorbis (вне аудиопотока)
+pub fn encode_ogg_vorbis_normalized(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
+    if samples.is_empty() {
+        return Err(anyhow::anyhow!("Пустой аудиобуфер"));
+    }
+    let mut peak = 0.0_f32;
+    for &s in samples {
+        if s.is_finite() {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+    let gain = if peak > 0.005 && peak < 0.80 {
+        (0.85 / peak).min(6.0)
+    } else {
+        1.0
+    };
+    let boosted: Vec<f32> = samples
+        .iter()
+        .map(|&s| {
+            if s.is_finite() {
+                (s * gain).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    encode_ogg_vorbis(&boosted, sample_rate)
+}
+
 fn calc_rms(mono: &[f32]) -> f32 {
     if mono.is_empty() {
         return 0.0;
@@ -157,12 +190,51 @@ fn calc_rms(mono: &[f32]) -> f32 {
     (sum_sq / mono.len() as f32).sqrt()
 }
 
+/// Умное сведение в моно: если один канал заметно громче другого (например, одна активная петличка
+/// в двухканальном ресивере), берётся громкий канал без потери громкости (-6 дБ).
+fn mix_to_mono<T: Copy>(data: &[T], channels: usize, to_f32: fn(T) -> f32) -> Vec<f32> {
+    let ch = channels.max(1);
+    if ch == 1 {
+        return data.iter().copied().map(to_f32).collect();
+    }
+    let frames = data.len() / ch;
+    if frames == 0 {
+        return Vec::new();
+    }
+    if ch == 2 {
+        let mut sum0 = 0.0_f32;
+        let mut sum1 = 0.0_f32;
+        for f in data.chunks_exact(2) {
+            let a = to_f32(f[0]);
+            let b = to_f32(f[1]);
+            sum0 += a * a;
+            sum1 += b * b;
+        }
+        let rms0 = (sum0 / frames as f32).sqrt();
+        let rms1 = (sum1 / frames as f32).sqrt();
+        if rms0 > rms1 * 3.0 {
+            return data.chunks_exact(2).map(|f| to_f32(f[0])).collect();
+        } else if rms1 > rms0 * 3.0 {
+            return data.chunks_exact(2).map(|f| to_f32(f[1])).collect();
+        } else {
+            return data
+                .chunks_exact(2)
+                .map(|f| (to_f32(f[0]) + to_f32(f[1])) * 0.5)
+                .collect();
+        }
+    }
+    data.chunks_exact(ch)
+        .map(|f| f.iter().copied().map(to_f32).sum::<f32>() / ch as f32)
+        .collect()
+}
+
 /// Фоновый поток захвата микрофона:
 /// - в режиме «Перехват / Прямой микрофон» шлёт сырой звук напрямую в VB-Cable (минуя STT/LLM/TTS)
-/// - в режиме «Генерация» работает VAD (нарезка фраз по паузе тишины, не дольше 12 с подряд)
+/// - в режиме «Генерация» работает VAD с pre-roll (400 мс) и гистерезисом (не рвёт тихую середину фразы).
+/// Само кодирование в OGG и нормализация вынесены из аудиоколбэка, чтобы WASAPI не терял куски речи.
 pub fn spawn_mic_listener(
     state: Arc<SharedState>,
-    phrase_tx: mpsc::Sender<Vec<u8>>,
+    phrase_tx: mpsc::Sender<(u32, Vec<f32>)>,
     passthrough_tx: std_mpsc::SyncSender<(u32, Vec<f32>)>,
 ) {
     std::thread::spawn(move || loop {
@@ -206,9 +278,10 @@ pub fn spawn_mic_listener(
 
         struct MicVad {
             state: Arc<SharedState>,
-            tx: mpsc::Sender<Vec<u8>>,
+            tx: mpsc::Sender<(u32, Vec<f32>)>,
             pass_tx: std_mpsc::SyncSender<(u32, Vec<f32>)>,
             sample_rate: u32,
+            pre_roll: VecDeque<f32>,
             buffer: Vec<f32>,
             speaking: bool,
             silence_frames: usize,
@@ -217,10 +290,18 @@ pub fn spawn_mic_listener(
 
         impl MicVad {
             fn reset(&mut self) {
+                self.pre_roll.clear();
                 self.buffer.clear();
                 self.speaking = false;
                 self.silence_frames = 0;
                 self.voiced_frames = 0;
+            }
+
+            fn push_pre_roll(&mut self, mono: &[f32], max_len: usize) {
+                self.pre_roll.extend(mono.iter().copied());
+                while self.pre_roll.len() > max_len {
+                    self.pre_roll.pop_front();
+                }
             }
 
             fn send_phrase(&mut self, queue_limit: usize) {
@@ -232,18 +313,16 @@ pub fn spawn_mic_listener(
                     ));
                     return;
                 }
-                match encode_ogg_vorbis(&self.buffer, self.sample_rate) {
-                    Ok(ogg) => match self.tx.try_send(ogg) {
-                        Ok(()) => {
-                            let n = self.state.mic_sent_count.fetch_add(1, Ordering::Relaxed) + 1;
-                            self.state.set_mic_status(&format!("Отправлен запрос #{}", n));
-                        }
-                        Err(e) => {
-                            self.state.set_mic_status(&format!("Канал занят: {}", e));
-                        }
-                    },
+                let raw = std::mem::take(&mut self.buffer);
+                let dur_sec = raw.len() as f32 / self.sample_rate.max(1) as f32;
+                match self.tx.try_send((self.sample_rate, raw)) {
+                    Ok(()) => {
+                        let n = self.state.mic_sent_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.state
+                            .set_mic_status(&format!("Отправлен запрос #{} ({:.1} с)", n, dur_sec));
+                    }
                     Err(e) => {
-                        self.state.set_mic_status(&format!("Ошибка OGG: {}", e));
+                        self.state.set_mic_status(&format!("Канал занят: {}", e));
                     }
                 }
             }
@@ -288,40 +367,56 @@ pub fn spawn_mic_listener(
                             c.audio.queue_limit.clamp(1, 8),
                         )
                     })
-                    .unwrap_or((0.035, 700, 3));
+                    .unwrap_or((0.025, 1200, 3));
 
+                let start_threshold = threshold;
+                // Гистерезис: после начала фразы запись не прерывается на тихих слогах в середине
+                let keep_threshold = (start_threshold * 0.45).max(0.002);
+                let pre_roll_max = (self.sample_rate as usize * 400) / 1000;
                 let pause_samples = (self.sample_rate as usize * pause_ms as usize) / 1000;
-                let min_voiced_samples = (self.sample_rate as usize * 250) / 1000;
-                let max_phrase_samples = self.sample_rate as usize * 12;
+                let min_voiced_samples = (self.sample_rate as usize * 220) / 1000;
+                let max_phrase_samples = self.sample_rate as usize * 15;
 
-                if rms >= threshold {
-                    self.speaking = true;
-                    self.silence_frames = 0;
-                    self.voiced_frames += mono_chunk.len();
+                if !self.speaking {
+                    if rms >= start_threshold {
+                        self.speaking = true;
+                        self.silence_frames = 0;
+                        self.buffer.clear();
+                        self.buffer.extend(self.pre_roll.drain(..));
+                        self.buffer.extend_from_slice(&mono_chunk);
+                        self.voiced_frames = mono_chunk.len();
+                        self.state.set_mic_status("Запись речи...");
+                    } else {
+                        self.push_pre_roll(&mono_chunk, pre_roll_max);
+                        self.state.set_mic_status(&format!(
+                            "Тише порога ({:.3} | пауза {} мс)",
+                            start_threshold, pause_ms
+                        ));
+                    }
+                } else {
                     self.buffer.extend_from_slice(&mono_chunk);
-                    self.state.set_mic_status("Запись речи...");
+                    if rms >= keep_threshold {
+                        self.silence_frames = 0;
+                        self.voiced_frames += mono_chunk.len();
+                        self.state.set_mic_status("Запись речи...");
+                    } else {
+                        self.silence_frames += mono_chunk.len();
+                        self.state.set_mic_status("Пауза перед отправкой...");
+                    }
+
                     if self.buffer.len() >= max_phrase_samples {
                         if self.voiced_frames >= min_voiced_samples {
                             self.send_phrase(queue_limit);
                         }
                         self.reset();
-                    }
-                } else if self.speaking {
-                    self.buffer.extend_from_slice(&mono_chunk);
-                    self.silence_frames += mono_chunk.len();
-                    if self.silence_frames >= pause_samples {
+                    } else if self.silence_frames >= pause_samples {
                         if self.voiced_frames >= min_voiced_samples {
                             self.send_phrase(queue_limit);
                         } else {
                             self.state.set_mic_status("Короткий шум отброшен");
                         }
                         self.reset();
-                    } else {
-                        self.state.set_mic_status("Пауза перед отправкой...");
                     }
-                } else {
-                    self.state
-                        .set_mic_status(&format!("Тише порога ({:.3})", threshold));
                 }
             }
         }
@@ -331,6 +426,7 @@ pub fn spawn_mic_listener(
             tx: phrase_tx.clone(),
             pass_tx: passthrough_tx.clone(),
             sample_rate,
+            pre_roll: VecDeque::new(),
             buffer: Vec::new(),
             speaking: false,
             silence_frames: 0,
@@ -347,7 +443,7 @@ pub fn spawn_mic_listener(
             rodio::cpal::SampleFormat::F32 => device.build_input_stream(
                 &stream_cfg,
                 move |data: &[f32], _| {
-                    let mono: Vec<f32> = data.chunks(ch).map(|f| f[0]).collect();
+                    let mono = mix_to_mono(data, ch, |v| v);
                     vad.process(mono);
                 },
                 err_cb,
@@ -356,10 +452,7 @@ pub fn spawn_mic_listener(
             rodio::cpal::SampleFormat::I16 => device.build_input_stream(
                 &stream_cfg,
                 move |data: &[i16], _| {
-                    let mono: Vec<f32> = data
-                        .chunks(ch)
-                        .map(|f| f[0] as f32 / i16::MAX as f32)
-                        .collect();
+                    let mono = mix_to_mono(data, ch, |v| v as f32 / i16::MAX as f32);
                     vad.process(mono);
                 },
                 err_cb,
@@ -368,10 +461,7 @@ pub fn spawn_mic_listener(
             rodio::cpal::SampleFormat::U16 => device.build_input_stream(
                 &stream_cfg,
                 move |data: &[u16], _| {
-                    let mono: Vec<f32> = data
-                        .chunks(ch)
-                        .map(|f| (f[0] as f32 - 32768.0) / 32768.0)
-                        .collect();
+                    let mono = mix_to_mono(data, ch, |v| (v as f32 - 32768.0) / 32768.0);
                     vad.process(mono);
                 },
                 err_cb,

@@ -6,7 +6,7 @@ mod net;
 mod state;
 mod ui;
 
-use crate::audio::{list_audio_devices, play_mp3_to_device, spawn_loopback_listener, spawn_mic_listener, spawn_passthrough_output};
+use crate::audio::{encode_ogg_vorbis_normalized, list_audio_devices, play_mp3_to_device, spawn_loopback_listener, spawn_mic_listener, spawn_passthrough_output};
 use crate::config::AppConfig;
 use crate::net::{synthesize_edge_tts_with_diag, transcribe_audio, translate_audio_gemini_direct, translate_incoming_audio_gemini, translate_with_router};
 use crate::state::{RoutingState, SharedState, StageStatus};
@@ -41,7 +41,7 @@ fn main() -> eframe::Result<()> {
     }
 
     // Канал захвата фраз с микрофона -> конвейер обработки -> строгая FIFO очередь вывода
-    let (phrase_tx, mut phrase_rx) = mpsc::channel::<Vec<u8>>(8);
+    let (phrase_tx, mut phrase_rx) = mpsc::channel::<(u32, Vec<f32>)>(8);
     let (play_tx, mut play_rx) = mpsc::channel::<(Vec<u8>, f32)>(8);
 
     let (pass_tx, pass_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<f32>)>(16);
@@ -125,10 +125,28 @@ fn main() -> eframe::Result<()> {
     // Воркер сетевого конвейера (STT -> LLM -> Edge TTS)
     let state_net = state.clone();
     rt.spawn(async move {
-        while let Some(wav_bytes) = phrase_rx.recv().await {
+        while let Some((sample_rate, raw_samples)) = phrase_rx.recv().await {
             state_net.reset_signal.store(false, Ordering::SeqCst);
             state_net.queue_count.fetch_add(1, Ordering::SeqCst);
             let started = Instant::now();
+
+            let wav_bytes = match tokio::task::spawn_blocking(move || {
+                encode_ogg_vorbis_normalized(&raw_samples, sample_rate)
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    state_net.set_mic_status(&format!("Ошибка OGG: {}", e));
+                    state_net.finish_failed_item();
+                    continue;
+                }
+                Err(e) => {
+                    state_net.set_mic_status(&format!("Ошибка потока OGG: {}", e));
+                    state_net.finish_failed_item();
+                    continue;
+                }
+            };
 
             let cfg = match state_net.config.read() {
                 Ok(c) => c.clone(),
@@ -244,7 +262,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VoiceBridge v1.27")
+            .with_title("VoiceBridge v1.28")
             .with_transparent(true)
             .with_inner_size([380.0, 620.0])
             .with_min_inner_size([340.0, 500.0]),

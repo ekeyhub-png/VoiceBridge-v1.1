@@ -7,13 +7,18 @@ active_model_index = 0
 active_preset_index = -1 # -1 = базовый перевод без пресета
 speaker_gender = "auto"  # "auto" | "male" | "female"
 groq_api_key = ""
+incoming_api_key = ""
 
 [audio]
 input_device = ""
 output_device = "CABLE Input (VB-Audio Virtual Cable)"
+loopback_device = ""
+loopback_pause_ms = 700
+loopback_threshold = 0.015
+loopback_max_sec = 10
 vad_mode = true          # true = Авто (VAD), false = Push-to-Talk
-vad_pause_ms = 350
-vad_threshold = 0.02
+vad_pause_ms = 1200
+vad_threshold = 0.025
 queue_limit = 3          # 1..8
 
 [tts]
@@ -26,8 +31,9 @@ enabled = true
 locked = false
 font_size = 24.0
 bg_opacity = 0.45
+max_lines = 5
 pos = [420.0, 780.0]
-size = [680.0, 140.0]
+size = [680.0, 220.0]
 
 [hotkeys]
 toggle_translate = "F8"

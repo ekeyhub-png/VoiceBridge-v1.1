@@ -170,10 +170,10 @@ pub async fn translate_audio_gemini_direct(
     let instruction = format!(
         r#"{}
 
-Listen to the Russian speech in the attached audio.
+Listen to the ENTIRE Russian speech in the attached audio from start to finish without omitting any words.
 If there is only silence, breathing, or background noise, return strictly: {{"ru":"","en":""}}
 Otherwise return ONLY a valid JSON object with two string fields:
-{{"ru":"exact Russian transcript","en":"natural English translation ready for TTS"}}
+{{"ru":"exact verbatim Russian transcript","en":"natural English translation ready for TTS"}}
 No markdown fences, no extra text."#,
         style_prompt
     );
@@ -187,7 +187,7 @@ No markdown fences, no extra text."#,
             ]
         }],
         "generationConfig": {
-            "temperature": 0.4,
+            "temperature": 0.25,
             "responseMimeType": "application/json"
         }
     });

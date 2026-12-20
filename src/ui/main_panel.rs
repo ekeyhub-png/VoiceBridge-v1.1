@@ -325,6 +325,31 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                             cfg_changed = true;
                         }
                     });
+                    if cfg.audio.vad_mode {
+                        ui.horizontal(|ui| {
+                            ui.label("Пауза VAD:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut cfg.audio.vad_pause_ms, 150..=3000)
+                                        .suffix(" мс"),
+                                )
+                                .on_hover_text("Пауза тишины перед отправкой фразы (для длинных предложений лучше 1000–1500 мс)")
+                                .changed()
+                            {
+                                cfg_changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Порог микр:");
+                            if ui
+                                .add(egui::Slider::new(&mut cfg.audio.vad_threshold, 0.005..=0.10))
+                                .on_hover_text("Белая риска на зелёной полоске — голос должен её перепрыгивать")
+                                .changed()
+                            {
+                                cfg_changed = true;
+                            }
+                        });
+                    }
                 });
 
                 ui.add_space(6.0);

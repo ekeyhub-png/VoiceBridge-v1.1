@@ -3,45 +3,6 @@ use crate::ui::VoiceBridgeApp;
 use eframe::egui;
 use std::sync::atomic::Ordering;
 
-#[cfg(target_os = "windows")]
-fn apply_win32_colorkey(title: &str, key_rgb: [u8; 3]) {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    const GWL_EXSTYLE: i32 = -20;
-    const WS_EX_LAYERED: i32 = 0x0008_0000;
-    const LWA_COLORKEY: u32 = 0x0000_0001;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
-        fn GetWindowLongW(h_wnd: isize, n_index: i32) -> i32;
-        fn SetWindowLongW(h_wnd: isize, n_index: i32, dw_new_long: i32) -> i32;
-        fn SetLayeredWindowAttributes(h_wnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
-    }
-
-    let wide: Vec<u16> = OsStr::new(title)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
-        if hwnd != 0 {
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            if (ex & WS_EX_LAYERED) == 0 {
-                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-            }
-            let colorkey: u32 = ((key_rgb[2] as u32) << 16)
-                | ((key_rgb[1] as u32) << 8)
-                | (key_rgb[0] as u32);
-            SetLayeredWindowAttributes(hwnd, colorkey, 255, LWA_COLORKEY);
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn apply_win32_colorkey(_title: &str, _key_rgb: [u8; 3]) {}
-
 fn status_color(s: StageStatus) -> egui::Color32 {
     match s {
         StageStatus::Idle => egui::Color32::from_rgb(234, 179, 8),
@@ -70,7 +31,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
     let builder = egui::ViewportBuilder::default()
         .with_title("VoiceBridge Subtitles")
         .with_decorations(false)
-        .with_transparent(true)
+        .with_transparent(false)
         .with_always_on_top()
         .with_resizable(!locked)
         .with_mouse_passthrough(locked)
@@ -87,17 +48,16 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(!locked));
 
-            let key_rgb: [u8; 3] = [16, 17, 20];
-            apply_win32_colorkey("VoiceBridge Subtitles", key_rgb);
-            let bg = egui::Color32::from_rgb(key_rgb[0], key_rgb[1], key_rgb[2]);
+            // Сплошной серый фон без прозрачности и без цвет-ключа
+            let bg = egui::Color32::from_rgb(56, 60, 68);
 
             let frame = egui::Frame::none()
                 .fill(bg)
-                .rounding(10.0)
+                .rounding(0.0)
                 .inner_margin(10.0)
                 .stroke(egui::Stroke::new(
                     1.0_f32,
-                    egui::Color32::from_rgb(70, 76, 88),
+                    egui::Color32::from_rgb(100, 106, 118),
                 ));
 
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
@@ -326,7 +286,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
 
                 ui.add_space(6.0);
 
-                // --- ТЕКСТ СУБТИТРОВ (ДО 5 ПРЕДЛОЖЕНИЙ, ОТСТУП 10 PX, ПРОЗРАЧНЫЙ ФОН) ---
+                // --- ТЕКСТ СУБТИТРОВ (ДО 5 ПРЕДЛОЖЕНИЙ, ОТСТУП 10 PX, СЕРЫЙ ФОН) ---
                 let lines: Vec<String> = state
                     .subtitle_lines
                     .read()
