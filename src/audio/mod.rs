@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use voice_activity_detector::VoiceActivityDetector;
 
 pub fn list_audio_devices() -> (Vec<String>, Vec<String>) {
     let host = rodio::cpal::default_host();
@@ -228,10 +229,326 @@ fn mix_to_mono<T: Copy>(data: &[T], channels: usize, to_f32: fn(T) -> f32) -> Ve
         .collect()
 }
 
+/// Потоковый линейный ресемплер в 16 кГц для окон Silero VAD (512 сэмплов = 32 мс)
+struct Resampler16k {
+    src_rate: u32,
+    pos: f64,
+    prev_sample: f32,
+    has_prev: bool,
+}
+
+impl Resampler16k {
+    fn new(src_rate: u32) -> Self {
+        Self {
+            src_rate: src_rate.max(1),
+            pos: 1.0,
+            prev_sample: 0.0,
+            has_prev: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pos = 1.0;
+        self.prev_sample = 0.0;
+        self.has_prev = false;
+    }
+
+    fn push(&mut self, input: &[f32], out: &mut VecDeque<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        if self.src_rate == 16000 {
+            out.extend(input.iter().copied());
+            return;
+        }
+        let step = self.src_rate as f64 / 16000.0;
+        let mut ext = Vec::with_capacity(input.len() + 1);
+        ext.push(if self.has_prev {
+            self.prev_sample
+        } else {
+            input[0]
+        });
+        ext.extend_from_slice(input);
+
+        let limit = (ext.len() - 1) as f64;
+        while self.pos < limit {
+            let idx = self.pos.floor() as usize;
+            let frac = (self.pos - idx as f64) as f32;
+            let s0 = ext[idx];
+            let s1 = ext[idx + 1];
+            out.push_back(s0 + (s1 - s0) * frac);
+            self.pos += step;
+        }
+
+        self.prev_sample = *input.last().unwrap_or(&0.0);
+        self.has_prev = true;
+        self.pos -= input.len() as f64;
+        if self.pos < 0.0 {
+            self.pos = 0.0;
+        }
+    }
+}
+
+enum MicMsg {
+    Audio(Vec<f32>),
+    Reset,
+}
+
+struct MicVadWorker {
+    state: Arc<SharedState>,
+    tx: mpsc::Sender<(u32, Vec<f32>)>,
+    sample_rate: u32,
+    silero: Option<VoiceActivityDetector>,
+    resampler: Resampler16k,
+    resamp_buf: VecDeque<f32>,
+    pre_roll: VecDeque<f32>,
+    buffer: Vec<f32>,
+    speaking: bool,
+    silence_windows: usize,
+    voiced_windows: usize,
+    silence_frames: usize,
+    voiced_frames: usize,
+}
+
+impl MicVadWorker {
+    fn new(
+        state: Arc<SharedState>,
+        tx: mpsc::Sender<(u32, Vec<f32>)>,
+        sample_rate: u32,
+    ) -> Self {
+        let silero = match VoiceActivityDetector::builder()
+            .sample_rate(16000)
+            .chunk_size(512usize)
+            .build()
+        {
+            Ok(v) => {
+                state.set_mic_status("Silero VAD V5 активен");
+                Some(v)
+            }
+            Err(e) => {
+                state.set_mic_status(&format!("Silero недоступен ({}), резерв RMS", e));
+                None
+            }
+        };
+
+        Self {
+            state,
+            tx,
+            sample_rate,
+            silero,
+            resampler: Resampler16k::new(sample_rate),
+            resamp_buf: VecDeque::with_capacity(2048),
+            pre_roll: VecDeque::new(),
+            buffer: Vec::new(),
+            speaking: false,
+            silence_windows: 0,
+            voiced_windows: 0,
+            silence_frames: 0,
+            voiced_frames: 0,
+        }
+    }
+
+    fn reset_all(&mut self) {
+        self.pre_roll.clear();
+        self.buffer.clear();
+        self.resamp_buf.clear();
+        self.resampler.reset();
+        self.speaking = false;
+        self.silence_windows = 0;
+        self.voiced_windows = 0;
+        self.silence_frames = 0;
+        self.voiced_frames = 0;
+        if let Some(vad) = self.silero.as_mut() {
+            vad.reset();
+        }
+    }
+
+    fn reset_phrase(&mut self) {
+        self.pre_roll.clear();
+        self.buffer.clear();
+        self.speaking = false;
+        self.silence_windows = 0;
+        self.voiced_windows = 0;
+        self.silence_frames = 0;
+        self.voiced_frames = 0;
+        if let Some(vad) = self.silero.as_mut() {
+            vad.reset();
+        }
+    }
+
+    fn push_pre_roll(&mut self, mono: &[f32], max_len: usize) {
+        self.pre_roll.extend(mono.iter().copied());
+        while self.pre_roll.len() > max_len {
+            self.pre_roll.pop_front();
+        }
+    }
+
+    fn send_phrase(&mut self, queue_limit: usize) {
+        let current_q = self.state.queue_count.load(Ordering::SeqCst);
+        if current_q >= queue_limit {
+            self.state.set_mic_status(&format!(
+                "Очередь заполнена ({}/{})",
+                current_q, queue_limit
+            ));
+            return;
+        }
+        let raw = std::mem::take(&mut self.buffer);
+        let dur_sec = raw.len() as f32 / self.sample_rate.max(1) as f32;
+        match self.tx.try_send((self.sample_rate, raw)) {
+            Ok(()) => {
+                let n = self.state.mic_sent_count.fetch_add(1, Ordering::Relaxed) + 1;
+                self.state
+                    .set_mic_status(&format!("Отправлен запрос #{} ({:.1} с)", n, dur_sec));
+            }
+            Err(e) => {
+                self.state.set_mic_status(&format!("Канал занят: {}", e));
+            }
+        }
+    }
+
+    fn process_chunk(&mut self, mono_chunk: Vec<f32>) {
+        let (vad_threshold, pause_ms, queue_limit) = self
+            .state
+            .config
+            .read()
+            .map(|c| {
+                (
+                    c.audio.vad_threshold.clamp(0.002, 0.2),
+                    c.audio.vad_pause_ms.clamp(150, 3000),
+                    c.audio.queue_limit.clamp(1, 8),
+                )
+            })
+            .unwrap_or((0.025, 1200, 3));
+
+        // 0.7 сек pre-roll, чтобы не обрезались первые согласные
+        let pre_roll_max = (self.sample_rate as usize * 700) / 1000;
+        let max_phrase_samples = self.sample_rate as usize * 15;
+
+        if self.silero.is_some() {
+            if self.speaking {
+                self.buffer.extend_from_slice(&mono_chunk);
+            } else {
+                self.push_pre_roll(&mono_chunk, pre_roll_max);
+            }
+
+            self.resampler.push(&mono_chunk, &mut self.resamp_buf);
+
+            // Ползунок «Порог микр» (0.005..0.10) плавно задаёт порог вероятности Silero (0.38..0.85)
+            let start_prob = (0.35 + vad_threshold * 5.0).clamp(0.35, 0.85);
+            let keep_prob = (start_prob * 0.60).clamp(0.20, 0.60);
+            let pause_windows = ((pause_ms as usize) + 31) / 32;
+            let min_voiced_windows: usize = 8; // ~256 мс подтверждённой речи
+
+            while self.resamp_buf.len() >= 512 {
+                let chunk_i16: Vec<i16> = self
+                    .resamp_buf
+                    .drain(..512)
+                    .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
+                    .collect();
+
+                let prob = match self.silero.as_mut() {
+                    Some(vad) => vad.predict(chunk_i16),
+                    None => break,
+                };
+
+                if !self.speaking {
+                    if prob >= start_prob {
+                        self.speaking = true;
+                        self.silence_windows = 0;
+                        self.voiced_windows = 1;
+                        self.buffer.clear();
+                        self.buffer.extend(self.pre_roll.drain(..));
+                        self.state
+                            .set_mic_status(&format!("Silero: речь ({:.2})", prob));
+                    } else {
+                        self.state.set_mic_status(&format!(
+                            "Silero: ожидание ({:.2} / порог {:.2})",
+                            prob, start_prob
+                        ));
+                    }
+                } else {
+                    if prob >= keep_prob {
+                        self.silence_windows = 0;
+                        self.voiced_windows += 1;
+                        self.state
+                            .set_mic_status(&format!("Silero: речь ({:.2})", prob));
+                    } else {
+                        self.silence_windows += 1;
+                        self.state
+                            .set_mic_status(&format!("Silero: пауза ({:.2})", prob));
+                    }
+
+                    if self.buffer.len() >= max_phrase_samples {
+                        if self.voiced_windows >= min_voiced_windows {
+                            self.send_phrase(queue_limit);
+                        }
+                        self.reset_phrase();
+                    } else if self.silence_windows >= pause_windows {
+                        if self.voiced_windows >= min_voiced_windows {
+                            self.send_phrase(queue_limit);
+                        } else {
+                            self.state.set_mic_status("Silero: шум/всплеск отброшен");
+                        }
+                        self.reset_phrase();
+                    }
+                }
+            }
+        } else {
+            // Резервный RMS-детектор с 0.7 с pre-roll и гистерезисом
+            let rms = calc_rms(&mono_chunk);
+            let start_threshold = vad_threshold;
+            let keep_threshold = (start_threshold * 0.45).max(0.002);
+            let pause_samples = (self.sample_rate as usize * pause_ms as usize) / 1000;
+            let min_voiced_samples = (self.sample_rate as usize * 250) / 1000;
+
+            if !self.speaking {
+                if rms >= start_threshold {
+                    self.speaking = true;
+                    self.silence_frames = 0;
+                    self.buffer.clear();
+                    self.buffer.extend(self.pre_roll.drain(..));
+                    self.buffer.extend_from_slice(&mono_chunk);
+                    self.voiced_frames = mono_chunk.len();
+                    self.state.set_mic_status("RMS: запись речи...");
+                } else {
+                    self.push_pre_roll(&mono_chunk, pre_roll_max);
+                    self.state.set_mic_status(&format!(
+                        "RMS: тише порога ({:.3})",
+                        start_threshold
+                    ));
+                }
+            } else {
+                self.buffer.extend_from_slice(&mono_chunk);
+                if rms >= keep_threshold {
+                    self.silence_frames = 0;
+                    self.voiced_frames += mono_chunk.len();
+                    self.state.set_mic_status("RMS: запись речи...");
+                } else {
+                    self.silence_frames += mono_chunk.len();
+                    self.state.set_mic_status("RMS: пауза перед отправкой...");
+                }
+
+                if self.buffer.len() >= max_phrase_samples {
+                    if self.voiced_frames >= min_voiced_samples {
+                        self.send_phrase(queue_limit);
+                    }
+                    self.reset_phrase();
+                } else if self.silence_frames >= pause_samples {
+                    if self.voiced_frames >= min_voiced_samples {
+                        self.send_phrase(queue_limit);
+                    } else {
+                        self.state.set_mic_status("RMS: короткий шум отброшен");
+                    }
+                    self.reset_phrase();
+                }
+            }
+        }
+    }
+}
+
 /// Фоновый поток захвата микрофона:
-/// - в режиме «Перехват / Прямой микрофон» шлёт сырой звук напрямую в VB-Cable (минуя STT/LLM/TTS)
-/// - в режиме «Генерация» работает VAD с pre-roll (400 мс) и гистерезисом (не рвёт тихую середину фразы).
-/// Само кодирование в OGG и нормализация вынесены из аудиоколбэка, чтобы WASAPI не терял куски речи.
+/// - в режиме «Перехват / Прямой микрофон» шлёт сырой звук напрямую в VB-Cable (минуя Silero/STT/LLM/TTS)
+/// - в режиме «Генерация» передаёт поток в отдельный поток Silero VAD V5 (с pre-roll 0.7 с и гистерезисом).
 pub fn spawn_mic_listener(
     state: Arc<SharedState>,
     phrase_tx: mpsc::Sender<(u32, Vec<f32>)>,
@@ -276,65 +593,40 @@ pub fn spawn_mic_listener(
         let channels = supported.channels() as usize;
         let stream_cfg: rodio::cpal::StreamConfig = supported.into();
 
-        struct MicVad {
+        // Отдельный рабочий поток Silero VAD (завершается автоматически при смене микрофона)
+        let (worker_tx, worker_rx) = std_mpsc::sync_channel::<MicMsg>(64);
+        let worker_state = state.clone();
+        let worker_phrase_tx = phrase_tx.clone();
+        std::thread::spawn(move || {
+            let mut worker = MicVadWorker::new(worker_state, worker_phrase_tx, sample_rate);
+            while let Ok(msg) = worker_rx.recv() {
+                match msg {
+                    MicMsg::Reset => worker.reset_all(),
+                    MicMsg::Audio(chunk) => worker.process_chunk(chunk),
+                }
+            }
+        });
+
+        struct MicCallback {
             state: Arc<SharedState>,
-            tx: mpsc::Sender<(u32, Vec<f32>)>,
             pass_tx: std_mpsc::SyncSender<(u32, Vec<f32>)>,
+            worker_tx: std_mpsc::SyncSender<MicMsg>,
             sample_rate: u32,
-            pre_roll: VecDeque<f32>,
-            buffer: Vec<f32>,
-            speaking: bool,
-            silence_frames: usize,
-            voiced_frames: usize,
+            was_active: bool,
         }
 
-        impl MicVad {
-            fn reset(&mut self) {
-                self.pre_roll.clear();
-                self.buffer.clear();
-                self.speaking = false;
-                self.silence_frames = 0;
-                self.voiced_frames = 0;
-            }
-
-            fn push_pre_roll(&mut self, mono: &[f32], max_len: usize) {
-                self.pre_roll.extend(mono.iter().copied());
-                while self.pre_roll.len() > max_len {
-                    self.pre_roll.pop_front();
-                }
-            }
-
-            fn send_phrase(&mut self, queue_limit: usize) {
-                let current_q = self.state.queue_count.load(Ordering::SeqCst);
-                if current_q >= queue_limit {
-                    self.state.set_mic_status(&format!(
-                        "Очередь заполнена ({}/{})",
-                        current_q, queue_limit
-                    ));
-                    return;
-                }
-                let raw = std::mem::take(&mut self.buffer);
-                let dur_sec = raw.len() as f32 / self.sample_rate.max(1) as f32;
-                match self.tx.try_send((self.sample_rate, raw)) {
-                    Ok(()) => {
-                        let n = self.state.mic_sent_count.fetch_add(1, Ordering::Relaxed) + 1;
-                        self.state
-                            .set_mic_status(&format!("Отправлен запрос #{} ({:.1} с)", n, dur_sec));
-                    }
-                    Err(e) => {
-                        self.state.set_mic_status(&format!("Канал занят: {}", e));
-                    }
-                }
-            }
-
-            fn process(&mut self, mono_chunk: Vec<f32>) {
+        impl MicCallback {
+            fn handle(&mut self, mono_chunk: Vec<f32>) {
                 let rms = calc_rms(&mono_chunk);
                 if let Ok(mut lvl) = self.state.mic_level.write() {
                     *lvl = (rms * 5.0).min(1.0);
                 }
 
                 if self.state.muted.load(Ordering::Relaxed) {
-                    self.reset();
+                    if self.was_active {
+                        let _ = self.worker_tx.try_send(MicMsg::Reset);
+                        self.was_active = false;
+                    }
                     if let Ok(mut lvl) = self.state.mic_level.write() {
                         *lvl = 0.0;
                     }
@@ -343,94 +635,36 @@ pub fn spawn_mic_listener(
                 }
 
                 if self.state.passthrough_active.load(Ordering::Relaxed) {
-                    self.reset();
+                    if self.was_active {
+                        let _ = self.worker_tx.try_send(MicMsg::Reset);
+                        self.was_active = false;
+                    }
                     self.state.set_mic_status("Прямой микрофон (без API)");
                     let _ = self.pass_tx.try_send((self.sample_rate, mono_chunk));
                     return;
                 }
 
                 if !self.state.translate_enabled.load(Ordering::Relaxed) {
-                    self.reset();
+                    if self.was_active {
+                        let _ = self.worker_tx.try_send(MicMsg::Reset);
+                        self.was_active = false;
+                    }
                     self.state
                         .set_mic_status("Выкл — включите «Перевод: ВКЛ»");
                     return;
                 }
 
-                let (threshold, pause_ms, queue_limit) = self
-                    .state
-                    .config
-                    .read()
-                    .map(|c| {
-                        (
-                            c.audio.vad_threshold.clamp(0.002, 0.2),
-                            c.audio.vad_pause_ms.clamp(150, 3000),
-                            c.audio.queue_limit.clamp(1, 8),
-                        )
-                    })
-                    .unwrap_or((0.025, 1200, 3));
-
-                let start_threshold = threshold;
-                // Гистерезис: после начала фразы запись не прерывается на тихих слогах в середине
-                let keep_threshold = (start_threshold * 0.45).max(0.002);
-                let pre_roll_max = (self.sample_rate as usize * 400) / 1000;
-                let pause_samples = (self.sample_rate as usize * pause_ms as usize) / 1000;
-                let min_voiced_samples = (self.sample_rate as usize * 220) / 1000;
-                let max_phrase_samples = self.sample_rate as usize * 15;
-
-                if !self.speaking {
-                    if rms >= start_threshold {
-                        self.speaking = true;
-                        self.silence_frames = 0;
-                        self.buffer.clear();
-                        self.buffer.extend(self.pre_roll.drain(..));
-                        self.buffer.extend_from_slice(&mono_chunk);
-                        self.voiced_frames = mono_chunk.len();
-                        self.state.set_mic_status("Запись речи...");
-                    } else {
-                        self.push_pre_roll(&mono_chunk, pre_roll_max);
-                        self.state.set_mic_status(&format!(
-                            "Тише порога ({:.3} | пауза {} мс)",
-                            start_threshold, pause_ms
-                        ));
-                    }
-                } else {
-                    self.buffer.extend_from_slice(&mono_chunk);
-                    if rms >= keep_threshold {
-                        self.silence_frames = 0;
-                        self.voiced_frames += mono_chunk.len();
-                        self.state.set_mic_status("Запись речи...");
-                    } else {
-                        self.silence_frames += mono_chunk.len();
-                        self.state.set_mic_status("Пауза перед отправкой...");
-                    }
-
-                    if self.buffer.len() >= max_phrase_samples {
-                        if self.voiced_frames >= min_voiced_samples {
-                            self.send_phrase(queue_limit);
-                        }
-                        self.reset();
-                    } else if self.silence_frames >= pause_samples {
-                        if self.voiced_frames >= min_voiced_samples {
-                            self.send_phrase(queue_limit);
-                        } else {
-                            self.state.set_mic_status("Короткий шум отброшен");
-                        }
-                        self.reset();
-                    }
-                }
+                self.was_active = true;
+                let _ = self.worker_tx.try_send(MicMsg::Audio(mono_chunk));
             }
         }
 
-        let mut vad = MicVad {
+        let mut cb = MicCallback {
             state: state.clone(),
-            tx: phrase_tx.clone(),
             pass_tx: passthrough_tx.clone(),
+            worker_tx,
             sample_rate,
-            pre_roll: VecDeque::new(),
-            buffer: Vec::new(),
-            speaking: false,
-            silence_frames: 0,
-            voiced_frames: 0,
+            was_active: false,
         };
         let err_state = state.clone();
         let err_cb = move |err: rodio::cpal::StreamError| {
@@ -444,7 +678,7 @@ pub fn spawn_mic_listener(
                 &stream_cfg,
                 move |data: &[f32], _| {
                     let mono = mix_to_mono(data, ch, |v| v);
-                    vad.process(mono);
+                    cb.handle(mono);
                 },
                 err_cb,
                 None,
@@ -453,7 +687,7 @@ pub fn spawn_mic_listener(
                 &stream_cfg,
                 move |data: &[i16], _| {
                     let mono = mix_to_mono(data, ch, |v| v as f32 / i16::MAX as f32);
-                    vad.process(mono);
+                    cb.handle(mono);
                 },
                 err_cb,
                 None,
@@ -462,7 +696,7 @@ pub fn spawn_mic_listener(
                 &stream_cfg,
                 move |data: &[u16], _| {
                     let mono = mix_to_mono(data, ch, |v| (v as f32 - 32768.0) / 32768.0);
-                    vad.process(mono);
+                    cb.handle(mono);
                 },
                 err_cb,
                 None,
