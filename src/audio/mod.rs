@@ -920,4 +920,106 @@ pub fn spawn_loopback_listener(
                     }
                 } else {
                     self.state
-                        .set_sub_status(&
+                        .set_sub_status(&format!("Тише порога ({:.3})", threshold));
+                }
+            }
+        }
+
+        let mut vad = LoopbackVad {
+            state: state.clone(),
+            tx: incoming_tx.clone(),
+            sample_rate,
+            buffer: Vec::new(),
+            speaking: false,
+            silence_frames: 0,
+            voiced_frames: 0,
+        };
+        let err_state = state.clone();
+        let err_cb = move |err: rodio::cpal::StreamError| {
+            err_state.set_sub_status(&format!("Ошибка Loopback: {}", err));
+            tracing::error!("Loopback audio error: {}", err);
+        };
+
+        let ch = channels.max(1);
+        let stream_res = match sample_format {
+            rodio::cpal::SampleFormat::F32 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[f32], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(ch)
+                        .map(|f| f.iter().copied().sum::<f32>() / ch as f32)
+                        .collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            rodio::cpal::SampleFormat::I16 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[i16], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(ch)
+                        .map(|f| {
+                            let s: f32 = f.iter().map(|&v| v as f32 / i16::MAX as f32).sum();
+                            s / ch as f32
+                        })
+                        .collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            rodio::cpal::SampleFormat::U16 => device.build_input_stream(
+                &stream_cfg,
+                move |data: &[u16], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(ch)
+                        .map(|f| {
+                            let s: f32 = f
+                                .iter()
+                                .map(|&v| (v as f32 - 32768.0) / 32768.0)
+                                .sum();
+                            s / ch as f32
+                        })
+                        .collect();
+                    vad.process(mono);
+                },
+                err_cb,
+                None,
+            ),
+            other => {
+                state.set_sub_status(&format!("Формат не поддерживается: {:?}", other));
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+        };
+
+        match stream_res {
+            Ok(stream) => {
+                if let Err(e) = stream.play() {
+                    state.set_sub_status(&format!("Не запустился Loopback: {}", e));
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    continue;
+                }
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let current_dev = state
+                        .config
+                        .read()
+                        .map(|c| c.audio.loopback_device.clone())
+                        .unwrap_or_default();
+                    if current_dev != selected_dev {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                if let Ok(mut lvl) = state.loopback_level.write() {
+                    *lvl = 0.0;
+                }
+                state.set_sub_status(&format!("Не открылся Loopback: {}", e));
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+        }
+    });
+}
