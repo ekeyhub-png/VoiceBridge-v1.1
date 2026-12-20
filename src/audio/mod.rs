@@ -67,6 +67,19 @@ pub fn play_mp3_to_device(
     Ok(())
 }
 
+
+/// Проигрывание тестового аудио в наушники по умолчанию (не прерывается режимом «Прямой микрофон»)
+pub fn play_test_mp3(mp3_bytes: Vec<u8>, playback_speed: f32) -> Result<()> {
+    let device = find_output_device(None)?;
+    let (_stream, stream_handle) = rodio::OutputStream::try_from_device(&device)?;
+    let sink = rodio::Sink::try_new(&stream_handle)?;
+    sink.set_speed(playback_speed.clamp(0.5, 1.5));
+    let source = rodio::Decoder::new(Cursor::new(mp3_bytes))?;
+    sink.append(source);
+    sink.sleep_until_end();
+    Ok(())
+}
+
 /// Поток прямого проброса микрофона в CABLE Input (режим «Перехват»)
 pub fn spawn_passthrough_output(
     state: Arc<SharedState>,

@@ -3,28 +3,47 @@ use crate::ui::{SettingsTab, VoiceBridgeApp};
 use eframe::egui;
 
 pub fn render_settings_window(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
-    let mut open = app.show_settings;
-    egui::Window::new("Настройки — VoiceBridge")
-        .open(&mut open)
-        .default_size([520.0, 440.0])
-        .resizable(true)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut app.settings_tab, SettingsTab::ModelsAndNet, "Модели и сеть");
-                ui.selectable_value(&mut app.settings_tab, SettingsTab::Presets, "Пресеты промптов");
-                ui.selectable_value(&mut app.settings_tab, SettingsTab::AudioAndKeys, "Звук и клавиши");
-                ui.selectable_value(&mut app.settings_tab, SettingsTab::Help, "Помощь");
-            });
-            ui.separator();
+    // Открываем окно настроек/помощи отдельным окном на 10 px ниже нижнего края главного окна
+    let spawn_pos = ctx.input(|i| {
+        if let Some(rect) = i.viewport().outer_rect {
+            [rect.min.x, rect.max.y + 10.0]
+        } else {
+            [120.0, 680.0]
+        }
+    });
 
-            egui::ScrollArea::vertical().show(ui, |ui| match app.settings_tab {
-                SettingsTab::ModelsAndNet => render_models_tab(app, ui),
-                SettingsTab::Presets => render_presets_tab(app, ui),
-                SettingsTab::AudioAndKeys => render_audio_keys_tab(app, ui),
-                SettingsTab::Help => render_help_tab(app, ui),
+    let builder = egui::ViewportBuilder::default()
+        .with_title("Настройки — VoiceBridge")
+        .with_position(spawn_pos)
+        .with_inner_size([540.0, 460.0])
+        .with_min_inner_size([400.0, 320.0])
+        .with_resizable(true);
+
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of("voicebridge_settings"),
+        builder,
+        |ctx, _class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                app.show_settings = false;
+            }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut app.settings_tab, SettingsTab::ModelsAndNet, "Модели и сеть");
+                    ui.selectable_value(&mut app.settings_tab, SettingsTab::Presets, "Пресеты промптов");
+                    ui.selectable_value(&mut app.settings_tab, SettingsTab::AudioAndKeys, "Звук и клавиши");
+                    ui.selectable_value(&mut app.settings_tab, SettingsTab::Help, "Помощь");
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical().show(ui, |ui| match app.settings_tab {
+                    SettingsTab::ModelsAndNet => render_models_tab(app, ui),
+                    SettingsTab::Presets => render_presets_tab(app, ui),
+                    SettingsTab::AudioAndKeys => render_audio_keys_tab(app, ui),
+                    SettingsTab::Help => render_help_tab(app, ui),
+                });
             });
-        });
-    app.show_settings = open;
+        },
+    );
 }
 
 fn render_models_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {

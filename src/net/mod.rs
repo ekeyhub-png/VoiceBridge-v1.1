@@ -188,7 +188,8 @@ No markdown fences, no extra text."#,
         }],
         "generationConfig": {
             "temperature": 0.25,
-            "responseMimeType": "application/json"
+            "responseMimeType": "application/json",
+            "thinkingConfig": { "thinkingBudget": 0 }
         }
     });
 
@@ -785,7 +786,8 @@ pub async fn translate_incoming_audio_gemini(
             ]
         }],
         "generationConfig": {
-            "temperature": 0.3
+            "temperature": 0.3,
+            "thinkingConfig": { "thinkingBudget": 0 }
         }
     });
 

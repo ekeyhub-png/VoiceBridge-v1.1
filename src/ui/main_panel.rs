@@ -1,4 +1,4 @@
-use crate::audio::{list_audio_devices, play_mp3_to_device};
+use crate::audio::{list_audio_devices, play_test_mp3};
 use crate::net::synthesize_edge_tts_with_diag;
 use crate::ui::{SettingsTab, VoiceBridgeApp};
 use eframe::egui;
@@ -283,8 +283,13 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                                         if let Ok(mut m) = st.status_message.write() {
                                             *m = if cfg_clone.tts.use_local_tts { format!("Kokoro OK ({})", cfg_clone.tts.local_tts_voice) } else { format!("Edge TTS OK ({})", voice) };
                                         }
+                                        let st_err = st.clone();
                                         let _ = std::thread::spawn(move || {
-                                            let _ = play_mp3_to_device(mp3, None, st, 1.0);
+                                            if let Err(e) = play_test_mp3(mp3, 1.0) {
+                                                if let Ok(mut m) = st_err.status_message.write() {
+                                                    *m = format!("Ошибка воспроизведения: {}", e);
+                                                }
+                                            }
                                         });
                                     }
                                     Ok((mp3, Some(edge_err))) => {
@@ -294,8 +299,13 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                                         if let Ok(mut m) = st.status_message.write() {
                                             *m = format!("Google TTS (x{:.2}) | Edge: {}", speed, edge_err);
                                         }
+                                        let st_err = st.clone();
                                         let _ = std::thread::spawn(move || {
-                                            let _ = play_mp3_to_device(mp3, None, st, speed);
+                                            if let Err(e) = play_test_mp3(mp3, speed) {
+                                                if let Ok(mut m) = st_err.status_message.write() {
+                                                    *m = format!("Ошибка воспроизведения: {}", e);
+                                                }
+                                            }
                                         });
                                     }
                                     Err(e) => {
