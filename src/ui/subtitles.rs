@@ -101,8 +101,11 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
         egui::ViewportId::from_hash_of("voicebridge_subtitles"),
         builder,
         move |ctx, _class| {
-            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(!locked));
+            // ВАЖНО: не отправлять MousePassthrough/Resizable через send_viewport_cmd каждый кадр —
+            // это вызывает set_cursor_hittest/set_resizable у окна, Windows шлёт событие изменения,
+            // immediate-viewport запрашивает перерисовку родителя => бесконечный цикл на 100% CPU.
+            // Эти свойства уже заданы в ViewportBuilder ниже (with_resizable / with_mouse_passthrough),
+            // а egui применяет их только при реальном изменении (diff в ViewportBuilder::patch).
 
             // Шапка с кнопками всегда сплошная; прозрачность (bg_opacity) применяется
             // только к фону текстовой области субтитров, сам текст непрозрачный.
