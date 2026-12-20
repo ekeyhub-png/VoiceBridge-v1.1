@@ -514,6 +514,7 @@ pub fn render_main_panel(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
                     app.settings_tab = SettingsTab::Help;
                 }
             });
+            ui.add_space(10.0);
         });
     });
 }

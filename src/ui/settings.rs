@@ -3,20 +3,20 @@ use crate::ui::{SettingsTab, VoiceBridgeApp};
 use eframe::egui;
 
 pub fn render_settings_window(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
-    // Открываем окно настроек/помощи отдельным окном на 10 px ниже нижнего края главного окна
+    // Открываем окно настроек/помощи справа от главного окна, с высотой, чтобы нижняя кнопка была видна + 10 px отступ
     let spawn_pos = ctx.input(|i| {
         if let Some(rect) = i.viewport().outer_rect {
-            [rect.min.x, rect.max.y + 10.0]
+            [rect.max.x + 12.0, rect.min.y]
         } else {
-            [120.0, 680.0]
+            [420.0, 80.0]
         }
     });
 
     let builder = egui::ViewportBuilder::default()
         .with_title("Настройки — VoiceBridge")
         .with_position(spawn_pos)
-        .with_inner_size([540.0, 460.0])
-        .with_min_inner_size([400.0, 320.0])
+        .with_inner_size([540.0, 580.0])
+        .with_min_inner_size([420.0, 460.0])
         .with_resizable(true);
 
     ctx.show_viewport_immediate(
@@ -26,7 +26,9 @@ pub fn render_settings_window(app: &mut VoiceBridgeApp, ctx: &egui::Context) {
             if ctx.input(|i| i.viewport().close_requested()) {
                 app.show_settings = false;
             }
-            egui::CentralPanel::default().show(ctx, |ui| {
+            let panel_frame = egui::Frame::central_panel(&ctx.style())
+                .inner_margin(egui::Margin { left: 10.0, right: 10.0, top: 8.0, bottom: 10.0 });
+            egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut app.settings_tab, SettingsTab::ModelsAndNet, "Модели и сеть");
                     ui.selectable_value(&mut app.settings_tab, SettingsTab::Presets, "Пресеты промптов");

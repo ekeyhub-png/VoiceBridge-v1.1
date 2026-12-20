@@ -103,23 +103,23 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = egui::Color32::from_rgb(34, 139, 87);
     ctx.set_visuals(visuals);
 
-    // Более крупный и читаемый шрифт интерфейса (вместо мелкого 9-10 px)
+    // Шрифт интерфейса 11 px
     let mut style = (*ctx.style()).clone();
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+        egui::FontId::new(10.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+        egui::FontId::new(11.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(14.0, egui::FontFamily::Proportional),
+        egui::FontId::new(11.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        egui::FontId::new(17.0, egui::FontFamily::Proportional),
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
     );
     ctx.set_style(style);
 }

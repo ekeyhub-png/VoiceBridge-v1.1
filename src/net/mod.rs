@@ -178,7 +178,7 @@ No markdown fences, no extra text."#,
         style_prompt
     );
 
-    let body = json!({
+    let body_no_think = json!({
         "contents": [{
             "role": "user",
             "parts": [
@@ -192,6 +192,19 @@ No markdown fences, no extra text."#,
             "thinkingConfig": { "thinkingBudget": 0 }
         }
     });
+    let body_plain = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "text": instruction },
+                { "inline_data": { "mime_type": "audio/ogg", "data": b64 } }
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.25,
+            "responseMimeType": "application/json"
+        }
+    });
 
     let candidates = discover_gemini_flash_models(&client, &api_key).await;
     let mut errs = Vec::new();
@@ -200,7 +213,12 @@ No markdown fences, no extra text."#,
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
             model_id, api_key
         );
-        match client.post(&url).json(&body).send().await {
+        let body = if model_id.to_lowercase().contains("lite") {
+            &body_plain
+        } else {
+            &body_no_think
+        };
+        match client.post(&url).json(body).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let val: serde_json::Value = resp.json().await?;
                 let raw = val["candidates"][0]["content"]["parts"][0]["text"]
@@ -777,7 +795,7 @@ pub async fn translate_incoming_audio_gemini(
         cfg.incoming_prompt.clone()
     };
 
-    let body = json!({
+    let body_no_think = json!({
         "contents": [{
             "role": "user",
             "parts": [
@@ -790,15 +808,32 @@ pub async fn translate_incoming_audio_gemini(
             "thinkingConfig": { "thinkingBudget": 0 }
         }
     });
+    let body_plain = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "text": instruction },
+                { "inline_data": { "mime_type": "audio/ogg", "data": b64 } }
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.3
+        }
+    });
 
     let candidates = discover_gemini_flash_models(&client, &api_key).await;
     let mut errs = Vec::new();
-    for model_id in candidates.iter().take(2) {
+    for model_id in candidates.iter().take(4) {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
             model_id, api_key
         );
-        match client.post(&url).json(&body).send().await {
+        let body = if model_id.to_lowercase().contains("lite") {
+            &body_plain
+        } else {
+            &body_no_think
+        };
+        match client.post(&url).json(body).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let val: serde_json::Value = resp.json().await?;
                 let raw = val["candidates"][0]["content"]["parts"][0]["text"]
