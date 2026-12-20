@@ -26,6 +26,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item target/release/voicebridge.exe dist/VoiceBridge.exe
+          Copy-Item target/release/*.dll dist/ -ErrorAction SilentlyContinue
           Copy-Item config.example.toml dist/config.toml
           Copy-Item README.md dist/README.md
 
