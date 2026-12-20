@@ -41,8 +41,9 @@ fn main() -> eframe::Result<()> {
     }
 
     // Канал захвата фраз с микрофона -> конвейер обработки -> строгая FIFO очередь вывода
-    let (phrase_tx, mut phrase_rx) = mpsc::channel::<(u32, Vec<f32>)>(8);
-    let (play_tx, play_rx) = mpsc::channel::<(Vec<u8>, f32)>(8);
+    // Первый элемент каждой фразы — epoch (поколение очереди), см. SharedState::epoch.
+    let (phrase_tx, mut phrase_rx) = mpsc::channel::<(u64, u32, Vec<f32>)>(8);
+    let (play_tx, play_rx) = mpsc::channel::<(u64, Vec<u8>, f32)>(8);
 
     let (pass_tx, pass_rx) = std::sync::mpsc::sync_channel::<(u32, Vec<f32>)>(16);
     spawn_passthrough_output(state.clone(), pass_rx);
@@ -100,8 +101,11 @@ fn main() -> eframe::Result<()> {
     // Воркер сетевого конвейера (STT -> LLM -> Edge TTS)
     let state_net = state.clone();
     rt.spawn(async move {
-        while let Some((sample_rate, raw_samples)) = phrase_rx.recv().await {
-            state_net.reset_signal.store(false, Ordering::SeqCst);
+        while let Some((epoch, sample_rate, raw_samples)) = phrase_rx.recv().await {
+            // Фраза из устаревшего поколения (сброс/мьют/прямой микрофон, пока она лежала в канале)
+            if !state_net.is_current(epoch) {
+                continue;
+            }
             state_net.queue_count.fetch_add(1, Ordering::SeqCst);
             let started = Instant::now();
 
@@ -112,20 +116,31 @@ fn main() -> eframe::Result<()> {
             {
                 Ok(Ok(bytes)) => bytes,
                 Ok(Err(e)) => {
-                    state_net.set_mic_status(&format!("Ошибка OGG: {}", e));
-                    state_net.finish_failed_item();
+                    if state_net.is_current(epoch) {
+                        state_net.set_mic_status(&format!("Ошибка OGG: {}", e));
+                        state_net.finish_failed_item();
+                    }
                     continue;
                 }
                 Err(e) => {
-                    state_net.set_mic_status(&format!("Ошибка потока OGG: {}", e));
-                    state_net.finish_failed_item();
+                    if state_net.is_current(epoch) {
+                        state_net.set_mic_status(&format!("Ошибка потока OGG: {}", e));
+                        state_net.finish_failed_item();
+                    }
                     continue;
                 }
             };
 
+            if !state_net.is_current(epoch) {
+                continue;
+            }
+
             let cfg = match state_net.config.read() {
                 Ok(c) => c.clone(),
-                Err(_) => continue,
+                Err(_) => {
+                    state_net.finish_failed_item();
+                    continue;
+                }
             };
 
             if let Ok(mut r) = state_net.routing.write() {
@@ -139,16 +154,19 @@ fn main() -> eframe::Result<()> {
                 match translate_audio_gemini_direct(&cfg, wav_bytes).await {
                     Ok((ru, en)) if !en.is_empty() => (ru, en),
                     Ok(_) => {
-                        state_net.finish_failed_item();
+                        if state_net.is_current(epoch) {
+                            state_net.finish_failed_item();
+                        }
                         continue;
                     }
                     Err(e) => {
-                        let err_msg = format!("LLM: {}", e);
-                        if let Ok(mut m) = state_net.status_message.write() {
-                            *m = err_msg.clone();
+                        if state_net.is_current(epoch) {
+                            let err_msg = format!("LLM: {}", e);
+                            if let Ok(mut m) = state_net.status_message.write() {
+                                *m = err_msg;
+                            }
+                            state_net.finish_failed_item();
                         }
-
-                        state_net.finish_failed_item();
                         continue;
                     }
                 }
@@ -156,33 +174,45 @@ fn main() -> eframe::Result<()> {
                 let ru = match transcribe_audio(&cfg, wav_bytes, "ru").await {
                     Ok(t) if !t.is_empty() => t,
                     Ok(_) => {
-                        state_net.finish_failed_item();
+                        if state_net.is_current(epoch) {
+                            state_net.finish_failed_item();
+                        }
                         continue;
                     }
                     Err(e) => {
-                        let err_msg = format!("STT: {}", e);
-                        if let Ok(mut m) = state_net.status_message.write() {
-                            *m = err_msg.clone();
+                        if state_net.is_current(epoch) {
+                            let err_msg = format!("STT: {}", e);
+                            if let Ok(mut m) = state_net.status_message.write() {
+                                *m = err_msg;
+                            }
+                            state_net.finish_failed_item();
                         }
-
-                        state_net.finish_failed_item();
                         continue;
                     }
                 };
+                if !state_net.is_current(epoch) {
+                    continue;
+                }
                 let en = match translate_with_router(&cfg, &ru).await {
                     Ok(t) => t,
                     Err(e) => {
-                        let err_msg = format!("LLM: {}", e);
-                        if let Ok(mut m) = state_net.status_message.write() {
-                            *m = err_msg.clone();
+                        if state_net.is_current(epoch) {
+                            let err_msg = format!("LLM: {}", e);
+                            if let Ok(mut m) = state_net.status_message.write() {
+                                *m = err_msg;
+                            }
+                            state_net.finish_failed_item();
                         }
-
-                        state_net.finish_failed_item();
                         continue;
                     }
                 };
                 (ru, en)
             };
+
+            // Пока шёл перевод, очередь могли сбросить/замьютить — результат уже не нужен.
+            if !state_net.is_current(epoch) {
+                continue;
+            }
 
             state_net.push_log(ru_text, en_text.clone());
 
@@ -201,7 +231,14 @@ fn main() -> eframe::Result<()> {
                 cfg.tts.rate_percent,
             )
             .await;
-            state_net.tts_generating.store(false, Ordering::SeqCst);
+            if state_net.is_current(epoch) {
+                state_net.tts_generating.store(false, Ordering::SeqCst);
+            }
+
+            if !state_net.is_current(epoch) {
+                continue;
+            }
+
             match tts_res {
                 Ok((mp3, fallback_err)) => {
                     // Если сработал Google TTS, применяем скорость и pitch локально через rodio::Sink::set_speed
@@ -221,12 +258,12 @@ fn main() -> eframe::Result<()> {
                     if let Ok(mut m) = state_net.status_message.write() {
                         *m = "Готов".to_string();
                     }
-                    let _ = play_tx.send((mp3, speed)).await;
+                    let _ = play_tx.send((epoch, mp3, speed)).await;
                 }
                 Err(e) => {
                     let err_msg = format!("TTS: {}", e);
                     if let Ok(mut m) = state_net.status_message.write() {
-                        *m = err_msg.clone();
+                        *m = err_msg;
                     }
 
                     state_net.finish_failed_item();

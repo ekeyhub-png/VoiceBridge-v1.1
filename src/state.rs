@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, RwLock,
 };
 
@@ -50,7 +50,9 @@ pub struct SharedState {
     pub last_latency_sec: RwLock<f32>,
     pub routing: RwLock<RoutingState>,
     pub queue_count: AtomicUsize,
-    pub reset_signal: AtomicBool,
+    /// Поколение очереди: инкрементируется при «Сбросе», мьюте и переключении
+    /// «Прямого микрофона». Фразы/задачи с устаревшим epoch отбрасываются.
+    pub epoch: AtomicU64,
     pub subtitle_text: RwLock<String>,
     pub subtitle_lines: RwLock<VecDeque<String>>,
     pub logs: RwLock<VecDeque<PhraseLog>>,
@@ -76,7 +78,7 @@ impl SharedState {
             last_latency_sec: RwLock::new(0.0),
             routing: RwLock::new(RoutingState::default()),
             queue_count: AtomicUsize::new(0),
-            reset_signal: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
             subtitle_text: RwLock::new("VoiceBridge готов к работе.".to_string()),
             subtitle_lines: RwLock::new(VecDeque::from(["VoiceBridge готов к работе.".to_string()])),
             logs: RwLock::new(VecDeque::with_capacity(10)),
@@ -86,13 +88,29 @@ impl SharedState {
         })
     }
 
-    pub fn trigger_reset(&self) {
-        self.reset_signal.store(true, Ordering::SeqCst);
+    /// Текущее поколение очереди.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Актуальна ли задача/фраза, захватившая указанное поколение.
+    pub fn is_current(&self, epoch: u64) -> bool {
+        self.epoch.load(Ordering::SeqCst) == epoch
+    }
+
+    /// Начать новое поколение и сбросить состояние очереди (текущее воспроизведение,
+    /// фразы в каналах и в обработке отбрасываются, т.к. их epoch устарел).
+    fn bump_epoch_and_clear(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.tts_generating.store(false, Ordering::SeqCst);
         self.queue_count.store(0, Ordering::SeqCst);
         if let Ok(mut r) = self.routing.write() {
             *r = RoutingState::default();
         }
+    }
+
+    pub fn trigger_reset(&self) {
+        self.bump_epoch_and_clear();
         if let Ok(mut msg) = self.status_message.write() {
             *msg = "Очередь сброшена".to_string();
         }
@@ -101,11 +119,7 @@ impl SharedState {
     pub fn toggle_passthrough(&self) -> bool {
         let was_active = self.passthrough_active.fetch_xor(true, Ordering::SeqCst);
         let now_active = !was_active;
-        self.reset_signal.store(false, Ordering::SeqCst);
-        self.queue_count.store(0, Ordering::SeqCst);
-        if let Ok(mut r) = self.routing.write() {
-            *r = RoutingState::default();
-        }
+        self.bump_epoch_and_clear();
         if !now_active {
             self.translate_enabled.store(true, Ordering::SeqCst);
         }
@@ -123,33 +137,26 @@ impl SharedState {
         let was_muted = self.muted.fetch_xor(true, Ordering::SeqCst);
         let now_muted = !was_muted;
         if now_muted {
-            self.reset_signal.store(true, Ordering::SeqCst);
-            self.queue_count.store(0, Ordering::SeqCst);
-            if let Ok(mut r) = self.routing.write() {
-                *r = RoutingState::default();
-            }
+            self.bump_epoch_and_clear();
             if let Ok(mut msg) = self.status_message.write() {
                 *msg = "Мьют (микрофон выкл)".to_string();
             }
-        } else {
-            self.reset_signal.store(false, Ordering::SeqCst);
-            if let Ok(mut msg) = self.status_message.write() {
-                *msg = "Готов".to_string();
-            }
+        } else if let Ok(mut msg) = self.status_message.write() {
+            *msg = "Готов".to_string();
         }
         now_muted
     }
 
+    /// Снять один элемент очереди (ошибка/отбраковка актуальной фразы).
     pub fn finish_failed_item(&self) {
-        let prev = self.queue_count.load(Ordering::SeqCst);
-        let remaining = if prev > 0 {
-            self.queue_count.fetch_sub(1, Ordering::SeqCst).saturating_sub(1)
-        } else {
-            0
-        };
-        if remaining == 0 {
-            if let Ok(mut r) = self.routing.write() {
-                *r = RoutingState::default();
+        let res = self.queue_count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.saturating_sub(1))
+        });
+        if let Ok(prev) = res {
+            if prev <= 1 {
+                if let Ok(mut r) = self.routing.write() {
+                    *r = RoutingState::default();
+                }
             }
         }
     }

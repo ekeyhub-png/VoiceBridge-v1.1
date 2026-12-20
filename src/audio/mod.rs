@@ -43,13 +43,13 @@ fn find_output_device(target_device_name: Option<&str>) -> Result<rodio::cpal::D
 /// Фоновый поток воспроизведения очереди фраз в выбранное устройство вывода (VB-Cable).
 /// Аудиовыход (`OutputStream`) открывается один раз и переоткрывается только при смене устройства,
 /// а не на каждую фразу — без лишних щелчков и задержки на инициализацию.
-pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::Receiver<(Vec<u8>, f32)>) {
+pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::Receiver<(u64, Vec<u8>, f32)>) {
     std::thread::spawn(move || {
         let mut output: Option<(rodio::OutputStream, rodio::OutputStreamHandle, String)> = None;
 
-        while let Some((mp3_bytes, speed)) = rx.blocking_recv() {
-            if state.reset_signal.load(Ordering::SeqCst) {
-                state.finish_failed_item();
+        while let Some((epoch, mp3_bytes, speed)) = rx.blocking_recv() {
+            // Фраза из устаревшего поколения (сброс/мьют/прямой микрофон) — отбрасываем.
+            if !state.is_current(epoch) {
                 continue;
             }
             if let Ok(mut r) = state.routing.write() {
@@ -83,7 +83,7 @@ pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::Receiver<(Vec<u8>, f3
                             sink.set_speed(speed.clamp(0.5, 1.5));
                             sink.append(source);
                             while !sink.empty() {
-                                if state.reset_signal.load(Ordering::SeqCst)
+                                if !state.is_current(epoch)
                                     || state.passthrough_active.load(Ordering::SeqCst)
                                 {
                                     sink.stop();
@@ -98,24 +98,31 @@ pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::Receiver<(Vec<u8>, f3
                 }
             }
 
-            if let Ok(mut r) = state.routing.write() {
-                r.send = StageStatus::Done;
-            }
-            let prev = state.queue_count.load(Ordering::SeqCst);
-            if prev > 0 {
-                state.queue_count.fetch_sub(1, Ordering::SeqCst);
-            }
-
-            // Через 1.5 сек возвращаем статусы в жёлтый (если очередь пуста)
-            let st_idle = state.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                if st_idle.queue_count.load(Ordering::SeqCst) == 0 {
-                    if let Ok(mut r) = st_idle.routing.write() {
-                        *r = RoutingState::default();
-                    }
+            // Если поколение сменилось во время воспроизведения, состояние уже сброшено
+            // (trigger_reset/мьют/passthrough), счётчик очереди обнулён — ничего не трогаем.
+            if state.is_current(epoch) {
+                if let Ok(mut r) = state.routing.write() {
+                    r.send = StageStatus::Done;
                 }
-            });
+                let _ = state.queue_count.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |v| Some(v.saturating_sub(1)),
+                );
+
+                // Через 1.5 сек возвращаем статусы в жёлтый (если очередь пуста)
+                let st_idle = state.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    if st_idle.queue_count.load(Ordering::SeqCst) == 0
+                        && st_idle.is_current(epoch)
+                    {
+                        if let Ok(mut r) = st_idle.routing.write() {
+                            *r = RoutingState::default();
+                        }
+                    }
+                });
+            }
         }
     });
 }
@@ -362,7 +369,7 @@ enum MicMsg {
 
 struct MicVadWorker {
     state: Arc<SharedState>,
-    tx: mpsc::Sender<(u32, Vec<f32>)>,
+    tx: mpsc::Sender<(u64, u32, Vec<f32>)>,
     sample_rate: u32,
     silero: Option<VoiceActivityDetector>,
     resampler: Resampler16k,
@@ -379,7 +386,7 @@ struct MicVadWorker {
 impl MicVadWorker {
     fn new(
         state: Arc<SharedState>,
-        tx: mpsc::Sender<(u32, Vec<f32>)>,
+        tx: mpsc::Sender<(u64, u32, Vec<f32>)>,
         sample_rate: u32,
     ) -> Self {
         let silero = match VoiceActivityDetector::builder()
@@ -460,7 +467,8 @@ impl MicVadWorker {
         }
         let raw = std::mem::take(&mut self.buffer);
         let dur_sec = raw.len() as f32 / self.sample_rate.max(1) as f32;
-        match self.tx.try_send((self.sample_rate, raw)) {
+        let epoch = self.state.epoch();
+        match self.tx.try_send((epoch, self.sample_rate, raw)) {
             Ok(()) => {
                 let n = self.state.mic_sent_count.fetch_add(1, Ordering::Relaxed) + 1;
                 self.state
@@ -617,7 +625,7 @@ impl MicVadWorker {
 /// - в режиме «Генерация» передаёт поток в отдельный поток Silero VAD V5 (с pre-roll 0.7 с и гистерезисом).
 pub fn spawn_mic_listener(
     state: Arc<SharedState>,
-    phrase_tx: mpsc::Sender<(u32, Vec<f32>)>,
+    phrase_tx: mpsc::Sender<(u64, u32, Vec<f32>)>,
     passthrough_tx: std_mpsc::SyncSender<(u32, Vec<f32>)>,
 ) {
     std::thread::spawn(move || loop {
