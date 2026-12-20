@@ -70,6 +70,175 @@ fn get_active_proxy(cfg: &AppConfig) -> Option<String> {
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
 const TTS_HTTP_TIMEOUT_SECS: u64 = 10;
+const GEMINI_RETRY_BASE_MS: u64 = 500;
+const GEMINI_RETRY_MAX_MS: u64 = 3000;
+
+/// Транзиентные ошибки Gemini API, которые имеет смысл повторить (перегрузка/лимит).
+fn is_transient_status(code: u16) -> bool {
+    matches!(code, 429 | 500 | 502 | 503 | 504)
+}
+
+/// Короткое человекочитаемое сообщение из тела ошибки Gemini; ключ вырезается.
+fn gemini_error_message(body: &str, api_key: &str) -> String {
+    let msg = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| body.trim().to_string());
+    let cleaned = if api_key.is_empty() {
+        msg
+    } else {
+        msg.replace(api_key, "***")
+    };
+    cleaned.chars().take(160).collect()
+}
+
+/// Текст сетевой ошибки без утечки API-ключа.
+fn sanitize_reqwest_err(e: &reqwest::Error, api_key: &str) -> String {
+    let s = e.to_string();
+    let mut out = s
+        .split("?key=")
+        .next()
+        .unwrap_or("network error")
+        .to_string();
+    if !api_key.is_empty() {
+        out = out.replace(api_key, "***");
+    }
+    out
+}
+
+/// Запрос generateContent к Gemini API: ключ в заголовке (не в URL),
+/// авто-повтор при 429/5xx с учётом Retry-After (не дольше GEMINI_RETRY_MAX_MS).
+async fn gemini_generate(
+    client: &Client,
+    base_url: &str,
+    model_id: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    max_attempts: u32,
+) -> Result<serde_json::Value> {
+    let url = format!(
+        "{}/models/{}:generateContent",
+        base_url.trim_end_matches('/'),
+        model_id
+    );
+    let attempts = max_attempts.max(1);
+    let mut last_err = anyhow!("{}: нет ответа", model_id);
+    for attempt in 0..attempts {
+        match client
+            .post(&url)
+            .header("x-goog-api-key", api_key)
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after_ms = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| secs.saturating_mul(1000));
+                let txt = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    return serde_json::from_str::<serde_json::Value>(&txt)
+                        .map_err(|e| anyhow!("{}: некорректный JSON ответа ({})", model_id, e));
+                }
+                last_err = anyhow!(
+                    "{} ({}): {}",
+                    model_id,
+                    status,
+                    gemini_error_message(&txt, api_key)
+                );
+                if is_transient_status(status.as_u16()) && attempt + 1 < attempts {
+                    let delay = retry_after_ms
+                        .unwrap_or(GEMINI_RETRY_BASE_MS << attempt.min(4))
+                        .min(GEMINI_RETRY_MAX_MS);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(e) => {
+                last_err = anyhow!("{}: {}", model_id, sanitize_reqwest_err(&e, api_key));
+                if attempt + 1 < attempts {
+                    let delay = (GEMINI_RETRY_BASE_MS << attempt.min(4)).min(GEMINI_RETRY_MAX_MS);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Последняя рабочая flash-модель для ключа: не тратим каждый перевод на 503/429.
+static PREFERRED_GEMINI_MODEL: RwLock<Option<(String, String)>> = RwLock::new(None);
+
+fn preferred_gemini_model(api_key: &str) -> Option<String> {
+    PREFERRED_GEMINI_MODEL
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(k, _)| k == api_key).map(|(_, m)| m.clone()))
+}
+
+fn remember_gemini_model(api_key: &str, model_id: &str) {
+    if let Ok(mut g) = PREFERRED_GEMINI_MODEL.write() {
+        *g = Some((api_key.to_string(), model_id.to_string()));
+    }
+}
+
+/// Таймаут одного текстового перевода: лучше быстро перейти к следующей модели,
+/// чем ждать «думающую» модель десятки секунд в реальном времени.
+const TEXT_TRANSLATE_TIMEOUT_SECS: u64 = 5;
+
+/// Кулдаун недоступных моделей (model key -> момент, до которого не пробуем).
+static MODEL_COOLDOWN: RwLock<Option<std::collections::HashMap<String, std::time::Instant>>> =
+    RwLock::new(None);
+const MODEL_COOLDOWN_SHORT_SECS: u64 = 60;
+const MODEL_COOLDOWN_LONG_SECS: u64 = 600;
+
+fn model_key(model: &ModelConfig) -> String {
+    format!("{}|{}", model.base_url.trim_end_matches('/'), model.model_id)
+}
+
+fn model_on_cooldown(model: &ModelConfig) -> bool {
+    let key = model_key(model);
+    MODEL_COOLDOWN
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().and_then(|m| {
+                m.get(&key)
+                    .map(|until| std::time::Instant::now() < *until)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn mark_model_cooldown(model: &ModelConfig, long: bool) {
+    let secs = if long {
+        MODEL_COOLDOWN_LONG_SECS
+    } else {
+        MODEL_COOLDOWN_SHORT_SECS
+    };
+    if let Ok(mut g) = MODEL_COOLDOWN.write() {
+        let map = g.get_or_insert_with(std::collections::HashMap::new);
+        map.insert(
+            model_key(model),
+            std::time::Instant::now() + std::time::Duration::from_secs(secs),
+        );
+    }
+}
+
+fn clear_model_cooldown(model: &ModelConfig) {
+    if let Ok(mut g) = MODEL_COOLDOWN.write() {
+        if let Some(map) = g.as_mut() {
+            map.remove(&model_key(model));
+        }
+    }
+}
 
 /// Переиспользуемый HTTP-клиент: пул соединений и TLS-сессии живут между запросами
 /// (иначе на каждый запрос — новый хендшейк, +100–300 мс к задержке фразы).
@@ -129,12 +298,14 @@ async fn discover_gemini_flash_models(client: &Client, api_key: &str) -> Vec<Str
     }
 
     let mut found: Vec<String> = Vec::new();
-    let list_url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models?key={}",
-        api_key
-    );
+    let list_url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
 
-    if let Ok(resp) = client.get(&list_url).send().await {
+    if let Ok(resp) = client
+        .get(list_url)
+        .header("x-goog-api-key", api_key)
+        .send()
+        .await
+    {
         if resp.status().is_success() {
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 if let Some(models) = val["models"].as_array() {
@@ -149,14 +320,16 @@ async fn discover_gemini_flash_models(client: &Client, api_key: &str) -> Vec<Str
                         let raw_name = m["name"].as_str().unwrap_or("");
                         let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
                         let low = id.to_lowercase();
-                        // Берём мультимодальные Gemini Flash модели (без image/tts/embedding/vision-only)
+                        // Берём мультимодальные Gemini Flash модели (без image/tts/embedding/vision-only
+                        // и устаревших 2.0/2.5, которые отдают 404 новым ключам)
                         if low.starts_with("gemini-")
                             && low.contains("flash")
                             && !low.contains("image")
                             && !low.contains("tts")
                             && !low.contains("embedding")
-                            && !low.contains("2.0")
                             && !low.contains("omni")
+                            && !low.contains("2.0")
+                            && !low.contains("2.5")
                         {
                             found.push(id.to_string());
                         }
@@ -166,19 +339,37 @@ async fn discover_gemini_flash_models(client: &Client, api_key: &str) -> Vec<Str
         }
     }
 
-    // Сортируем: сначала gemini-flash-latest, затем более новые версии по убыванию (например 3.x -> 2.5)
+    // Приоритет: проверенные быстрые модели без долгих «размышлений»,
+    // затем остальные (lite раньше, свежие версии раньше).
+    fn priority(id: &str) -> usize {
+        const FAST: &[&str] = &[
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-flash-lite-latest",
+            "gemini-3-flash-preview",
+            "gemini-flash-latest",
+            "gemini-3.5-flash",
+        ];
+        FAST.iter().position(|m| *m == id).unwrap_or(FAST.len())
+    }
     found.sort_by(|a, b| {
-        let a_latest = a == "gemini-flash-latest";
-        let b_latest = b == "gemini-flash-latest";
-        b_latest.cmp(&a_latest).then_with(|| b.cmp(a))
+        let (pa, pb) = (priority(a), priority(b));
+        let la = a.to_lowercase();
+        let lb = b.to_lowercase();
+        let (a_lite, b_lite) = (la.contains("lite"), lb.contains("lite"));
+        pa.cmp(&pb)
+            .then_with(|| b_lite.cmp(&a_lite))
+            .then_with(|| lb.cmp(&la))
     });
     found.dedup();
 
     if found.is_empty() {
         found = vec![
+            "gemini-3.1-flash-lite".to_string(),
+            "gemini-3.5-flash-lite".to_string(),
+            "gemini-flash-lite-latest".to_string(),
             "gemini-flash-latest".to_string(),
-            "gemini-3-flash-preview".to_string(),
-            "gemini-2.5-flash".to_string(),
         ];
     } else if let Ok(mut guard) = CACHED_GEMINI_MODELS.write() {
         guard.retain(|(k, _)| k != api_key);
@@ -244,25 +435,28 @@ No markdown fences, no extra text."#,
         }
     });
 
-    let candidates = discover_gemini_flash_models(&client, &api_key).await;
+    let mut candidates = Vec::new();
+    if let Some(pref) = preferred_gemini_model(&api_key) {
+        candidates.push(pref);
+    }
+    for m in discover_gemini_flash_models(&client, &api_key).await {
+        if !candidates.contains(&m) {
+            candidates.push(m);
+        }
+    }
+    let base_url = "https://generativelanguage.googleapis.com/v1beta";
     let mut errs = Vec::new();
-    for model_id in candidates.iter().take(4) {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            model_id, api_key
-        );
+    for model_id in candidates.iter().take(6) {
         let body = if model_id.to_lowercase().contains("lite") {
             &body_plain
         } else {
             &body_no_think
         };
-        match client.post(&url).json(body).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let val: serde_json::Value = resp.json().await?;
-                let raw = val["candidates"][0]["content"]["parts"][0]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim();
+        match gemini_generate(&client, base_url, model_id, &api_key, body, 1).await {
+            Ok(val) => {
+                remember_gemini_model(&api_key, model_id);
+                let raw_val = extract_gemini_text(&val);
+                let raw = raw_val.trim();
                 if raw.is_empty() {
                     return Ok((String::new(), String::new()));
                 }
@@ -278,17 +472,17 @@ No markdown fences, no extra text."#,
                 }
                 return Ok((String::from("(речь)"), cleaned.to_string()));
             }
-            Ok(resp) => {
-                let status = resp.status();
-                errs.push(format!("{} ({})", model_id, status.as_u16()));
-            }
-            Err(e) => {
-                let clean_e = e.to_string().split("?key=").next().unwrap_or("network error").to_string();
-                errs.push(format!("{}: {}", model_id, clean_e));
-            }
+            Err(e) => errs.push(e.to_string()),
         }
     }
-    Err(anyhow!("{}", errs.join(" | ")))
+    Err(anyhow!(
+        "{}",
+        if errs.is_empty() {
+            "Gemini: нет доступных flash-моделей".to_string()
+        } else {
+            errs.join(" | ")
+        }
+    ))
 }
 
 /// 1a. Универсальный STT (используется, если задан Groq API Key)
@@ -326,31 +520,25 @@ async fn transcribe_gemini(cfg: &AppConfig, wav_bytes: Vec<u8>, lang: &str) -> R
         "generationConfig": { "temperature": 0.0 }
     });
 
-    let mut last_err = anyhow!("Gemini STT error");
-    for model_id in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            model_id, api_key
-        );
-        match client.post(&url).json(&body).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let val: serde_json::Value = resp.json().await?;
-                let out = val["candidates"][0]["content"]["parts"][0]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+    let base_url = "https://generativelanguage.googleapis.com/v1beta";
+    let mut candidates = Vec::new();
+    if let Some(pref) = preferred_gemini_model(&api_key) {
+        candidates.push(pref);
+    }
+    for m in discover_gemini_flash_models(&client, &api_key).await {
+        if !candidates.contains(&m) {
+            candidates.push(m);
+        }
+    }
+    let mut last_err = anyhow!("Gemini STT: нет доступных моделей");
+    for model_id in candidates.iter().take(4) {
+        match gemini_generate(&client, base_url, model_id, &api_key, &body, 1).await {
+            Ok(val) => {
+                remember_gemini_model(&api_key, model_id);
+                let out = extract_gemini_text(&val).trim().to_string();
                 return Ok(out);
             }
-            Ok(resp) => {
-                let status = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                let short: String = txt.chars().take(100).collect();
-                last_err = anyhow!("{} ({}): {}", model_id, status, short);
-            }
-            Err(e) => {
-                last_err = anyhow!("{}: {}", model_id, e);
-            }
+            Err(e) => last_err = e,
         }
     }
     Err(last_err)
@@ -409,31 +597,74 @@ pub async fn translate_with_router(cfg: &AppConfig, text: &str) -> Result<String
         if model.api_key.trim().is_empty() {
             continue;
         }
-        match call_llm(cfg, model, &system_prompt, text).await {
-            Ok(out) if !out.trim().is_empty() => return Ok(out.trim().to_string()),
+        if model_on_cooldown(model) {
+            last_err = anyhow!("{} временно недоступна", model.name);
+            continue;
+        }
+        // Основной модели даём один быстрый повтор на 429/5xx, остальным — без задержки.
+        let attempts = if idx == start_idx { 2 } else { 1 };
+        match call_llm_with_attempts(cfg, model, &system_prompt, text, attempts).await {
+            Ok(out) if !out.trim().is_empty() => {
+                clear_model_cooldown(model);
+                return Ok(out.trim().to_string());
+            }
             Ok(_) => last_err = anyhow!("Пустой ответ от {}", model.name),
-            Err(e) => last_err = e,
+            Err(e) => {
+                mark_model_cooldown(model, e.to_string().contains("(404"));
+                last_err = e;
+            }
         }
     }
 
-    // Авто-фоллбэк на gemini-2.5-flash по тому же ключу Google AI Studio, если Gemma недоступна
+    // Авто-фоллбэк на актуальные Gemini Flash по тому же ключу Google AI Studio,
+    // если активная модель недоступна (503/429/404/таймаут и т.п.).
     if cfg.auto_fallback {
         if let Some(gem) = cfg
             .models
             .iter()
             .find(|m| m.provider == ProviderKind::Gemini && !m.api_key.trim().is_empty())
         {
-            let fallback = ModelConfig {
-                name: "Gemini 2.5 Flash (Fallback)".to_string(),
-                provider: ProviderKind::Gemini,
-                base_url: gem.base_url.clone(),
-                model_id: "gemini-2.5-flash".to_string(),
-                api_key: gem.api_key.clone(),
-            };
-            if let Ok(out) = call_llm(cfg, &fallback, &system_prompt, text).await {
-                if !out.trim().is_empty() {
-                    return Ok(out.trim().to_string());
+            let api_key = gem.api_key.trim().to_string();
+            let mut fb_errs: Vec<String> = Vec::new();
+            if let Ok(client) = build_http_client(cfg) {
+                let mut candidates = Vec::new();
+                if let Some(pref) = preferred_gemini_model(&api_key) {
+                    candidates.push(pref);
                 }
+                for m in discover_gemini_flash_models(&client, &api_key).await {
+                    if !candidates.contains(&m) {
+                        candidates.push(m);
+                    }
+                }
+                for model_id in candidates.iter().take(8) {
+                    let fallback = ModelConfig {
+                        name: format!("{} (Fallback)", model_id),
+                        provider: ProviderKind::Gemini,
+                        base_url: gem.base_url.clone(),
+                        model_id: model_id.clone(),
+                        api_key: gem.api_key.clone(),
+                    };
+                    if model_on_cooldown(&fallback) {
+                        continue;
+                    }
+                    match call_llm_with_attempts(cfg, &fallback, &system_prompt, text, 1).await {
+                        Ok(out) if !out.trim().is_empty() => {
+                            clear_model_cooldown(&fallback);
+                            remember_gemini_model(&api_key, model_id);
+                            return Ok(out.trim().to_string());
+                        }
+                        Ok(_) => fb_errs.push(format!("{}: пустой ответ", model_id)),
+                        Err(e) => {
+                            mark_model_cooldown(&fallback, e.to_string().contains("(404"));
+                            fb_errs.push(e.to_string());
+                        }
+                    }
+                }
+            } else {
+                fb_errs.push("HTTP-клиент недоступен".to_string());
+            }
+            if !fb_errs.is_empty() {
+                last_err = anyhow!("{} | фоллбэк: {}", last_err, fb_errs.join(" | "));
             }
         }
     }
@@ -441,21 +672,39 @@ pub async fn translate_with_router(cfg: &AppConfig, text: &str) -> Result<String
     Err(last_err)
 }
 
-async fn call_llm(
+/// Достаёт текст ответа Gemini, пропуская «размышления» (parts с thought=true).
+fn extract_gemini_text(val: &serde_json::Value) -> String {
+    let parts = val["candidates"][0]["content"]["parts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out = String::new();
+    for p in &parts {
+        if p["thought"].as_bool() == Some(true) {
+            continue;
+        }
+        if let Some(t) = p["text"].as_str() {
+            out.push_str(t);
+        }
+    }
+    if out.is_empty() {
+        if let Some(t) = val["candidates"][0]["content"]["parts"][0]["text"].as_str() {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+async fn call_llm_with_attempts(
     cfg: &AppConfig,
     model: &ModelConfig,
     system_prompt: &str,
     user_text: &str,
+    max_attempts: u32,
 ) -> Result<String> {
     let client = build_http_client(cfg)?;
     match model.provider {
         ProviderKind::Gemini => {
-            let url = format!(
-                "{}/models/{}:generateContent?key={}",
-                model.base_url.trim_end_matches('/'),
-                model.model_id,
-                model.api_key.trim()
-            );
             // Модели семейства Gemma не поддерживают system_instruction в API — передаём промпт в user-части
             let is_gemma = model.model_id.to_lowercase().contains("gemma");
             let body = if is_gemma {
@@ -475,19 +724,30 @@ async fn call_llm(
                     "generationConfig": { "temperature": 0.7 }
                 })
             };
-            let resp = client.post(url).json(&body).send().await?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                let short: String = txt.chars().take(100).collect();
-                return Err(anyhow!("{} ({}): {}", model.model_id, status, short));
-            }
-            let val: serde_json::Value = resp.json().await?;
-            let out = val["candidates"][0]["content"]["parts"][0]["text"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            Ok(out)
+            let call = gemini_generate(
+                &client,
+                &model.base_url,
+                &model.model_id,
+                model.api_key.trim(),
+                &body,
+                max_attempts,
+            );
+            let val = match tokio::time::timeout(
+                std::time::Duration::from_secs(TEXT_TRANSLATE_TIMEOUT_SECS),
+                call,
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(anyhow!(
+                        "{}: таймаут ({} с)",
+                        model.model_id,
+                        TEXT_TRANSLATE_TIMEOUT_SECS
+                    ))
+                }
+            };
+            Ok(extract_gemini_text(&val))
         }
         ProviderKind::OpenaiCompat => {
             let url = format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
@@ -857,43 +1117,140 @@ pub async fn translate_incoming_audio_gemini(
         }
     });
 
-    let candidates = discover_gemini_flash_models(&client, &api_key).await;
+    let mut candidates = Vec::new();
+    if let Some(pref) = preferred_gemini_model(&api_key) {
+        candidates.push(pref);
+    }
+    for m in discover_gemini_flash_models(&client, &api_key).await {
+        if !candidates.contains(&m) {
+            candidates.push(m);
+        }
+    }
+    let base_url = "https://generativelanguage.googleapis.com/v1beta";
     let mut errs = Vec::new();
-    for model_id in candidates.iter().take(4) {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            model_id, api_key
-        );
+    for model_id in candidates.iter().take(6) {
         let body = if model_id.to_lowercase().contains("lite") {
             &body_plain
         } else {
             &body_no_think
         };
-        match client.post(&url).json(body).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let val: serde_json::Value = resp.json().await?;
-                let raw = val["candidates"][0]["content"]["parts"][0]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim();
+        match gemini_generate(&client, base_url, model_id, &api_key, body, 1).await {
+            Ok(val) => {
+                remember_gemini_model(&api_key, model_id);
+                let raw = extract_gemini_text(&val);
+                let raw = raw.trim();
                 if raw.is_empty() || raw.contains("[NO_SPEECH]") {
                     return Ok(String::new());
                 }
                 return Ok(raw.to_string());
             }
-            Ok(resp) => {
-                errs.push(format!("{} ({})", model_id, resp.status().as_u16()));
-            }
-            Err(e) => {
-                let clean_e = e
-                    .to_string()
-                    .split("?key=")
-                    .next()
-                    .unwrap_or("network error")
-                    .to_string();
-                errs.push(format!("{}: {}", model_id, clean_e));
-            }
+            Err(e) => errs.push(e.to_string()),
         }
     }
-    Err(anyhow!("{}", errs.join(" | ")))
+    Err(anyhow!(
+        "{}",
+        if errs.is_empty() {
+            "Gemini: нет доступных flash-моделей".to_string()
+        } else {
+            errs.join(" | ")
+        }
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_statuses_are_retried() {
+        for code in [429u16, 500, 502, 503, 504] {
+            assert!(is_transient_status(code), "{} должен считаться транзиентным", code);
+        }
+        for code in [400u16, 401, 403, 404] {
+            assert!(!is_transient_status(code), "{} не должен повторяться", code);
+        }
+    }
+
+    #[test]
+    fn gemini_error_message_extracts_and_redacts() {
+        let body = r#"{"error":{"code":503,"message":"High demand for key SECRET123, retry later","status":"UNAVAILABLE"}}"#;
+        let msg = gemini_error_message(body, "SECRET123");
+        assert!(msg.contains("High demand"));
+        assert!(!msg.contains("SECRET123"));
+        assert!(msg.contains("***"));
+    }
+
+    #[test]
+    fn gemini_error_message_falls_back_to_raw_body() {
+        let msg = gemini_error_message("plain text failure", "KEY");
+        assert_eq!(msg, "plain text failure");
+    }
+
+    #[test]
+    fn extract_gemini_text_skips_thought_parts() {
+        let val = json!({
+            "candidates": [{
+                "content": { "parts": [
+                    { "text": "thinking...", "thought": true },
+                    { "text": "Привет" }
+                ]}
+            }]
+        });
+        assert_eq!(extract_gemini_text(&val), "Привет");
+    }
+
+    #[test]
+    fn gemini_error_message_redacts_quota_key() {
+        let body = r#"{"error":{"code":429,"message":"quota for KEY999","status":"RESOURCE_EXHAUSTED"}}"#;
+        let msg = gemini_error_message(body, "KEY999");
+        assert!(!msg.contains("KEY999"));
+        assert!(msg.contains("quota"));
+    }
+
+    /// Живая проверка роутера: VB_LIVE_API_KEY=<ключ> [VB_LIVE_PROXY=http://127.0.0.1:10809]
+    #[tokio::test]
+    #[ignore]
+    async fn live_router_falls_back_from_unavailable_gemma() {
+        let Ok(key) = std::env::var("VB_LIVE_API_KEY") else {
+            return;
+        };
+        let mut cfg = AppConfig::default();
+        cfg.models = vec![ModelConfig {
+            name: "Gemma 4 31B (AI Studio)".to_string(),
+            provider: ProviderKind::Gemini,
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            model_id: "gemma-4-31b-it".to_string(),
+            api_key: key.clone(),
+        }];
+        if let Ok(proxy) = std::env::var("VB_LIVE_PROXY") {
+            cfg.use_proxy = true;
+            cfg.proxy = proxy;
+        }
+        let t0 = std::time::Instant::now();
+        let out = translate_with_router(&cfg, "Привет, как дела?")
+            .await
+            .expect("роутер должен вернуть перевод через фоллбэк");
+        let first = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let out2 = translate_with_router(&cfg, "Спасибо, до встречи!")
+            .await
+            .expect("повторный перевод должен пройти по закэшированной модели");
+        let second = t1.elapsed();
+        println!(
+            "LIVE: {:?} за {:?}; повтор: {:?} за {:?}; preferred={:?}",
+            out,
+            first,
+            out2,
+            second,
+            preferred_gemini_model(&key)
+        );
+        assert!(!out.trim().is_empty());
+        assert!(!out2.trim().is_empty());
+        assert!(!out.contains("503"), "в ответе не должно быть текста ошибки: {}", out);
+        assert!(
+            second < std::time::Duration::from_secs(5),
+            "повторный перевод не должен ждать недоступную модель: {:?}",
+            second
+        );
+    }
 }

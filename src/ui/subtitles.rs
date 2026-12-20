@@ -1,5 +1,5 @@
 use crate::state::{SharedState, StageStatus};
-use crate::ui::templates_panel::{self, PANEL_WIDTH};
+use crate::ui::templates_panel::{self, panel_width};
 use crate::ui::VoiceBridgeApp;
 use eframe::egui;
 use std::sync::atomic::Ordering;
@@ -26,6 +26,118 @@ fn same_f32(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0] - b[0]).abs() <= GEOM_EPS && (a[1] - b[1]).abs() <= GEOM_EPS
 }
 
+/// Рабочая область монитора (без панели задач), в egui-точках, для монитора,
+/// ближайшего к точке `point`.
+fn monitor_work_area(ctx: &egui::Context, point: egui::Pos2) -> Option<egui::Rect> {
+    let scale = ctx
+        .input(|i| i.viewport().native_pixels_per_point)
+        .filter(|s| *s > 0.0)
+        .unwrap_or(1.0);
+    #[cfg(windows)]
+    if let Some([l, t, r, b]) = win_work_area_px(point.x * scale, point.y * scale) {
+        return Some(egui::Rect::from_min_max(
+            egui::pos2(l / scale, t / scale),
+            egui::pos2(r / scale, b / scale),
+        ));
+    }
+    #[cfg(not(windows))]
+    let _ = point;
+    // Фоллбэк: размер монитора от начала координат.
+    let _ = scale;
+    let size = ctx.input(|i| i.viewport().monitor_size)?;
+    Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size))
+}
+
+#[cfg(windows)]
+fn win_work_area_px(x: f32, y: f32) -> Option<[f32; 4]> {
+    #[repr(C)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        dw_flags: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromPoint(pt: WinPoint, dw_flags: u32) -> *mut core::ffi::c_void;
+        fn GetMonitorInfoW(hmonitor: *mut core::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    unsafe {
+        let mon = MonitorFromPoint(
+            WinPoint {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        if mon.is_null() {
+            return None;
+        }
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return None;
+        }
+        Some([
+            mi.rc_work.left as f32,
+            mi.rc_work.top as f32,
+            mi.rc_work.right as f32,
+            mi.rc_work.bottom as f32,
+        ])
+    }
+}
+
+/// Вписывает окно в рабочую область: уменьшает размер, если не влезает,
+/// и сдвигает позицию, чтобы окно не выходило за края экрана.
+fn clamp_rect_to(work: egui::Rect, pos: egui::Pos2, size: egui::Vec2) -> (egui::Pos2, egui::Vec2) {
+    let size = egui::vec2(size.x.min(work.width()), size.y.min(work.height()));
+    let x = pos
+        .x
+        .clamp(work.min.x, (work.max.x - size.x).max(work.min.x));
+    let y = pos
+        .y
+        .clamp(work.min.y, (work.max.y - size.y).max(work.min.y));
+    (egui::pos2(x, y), size)
+}
+
+fn clamp_window_rect(
+    ctx: &egui::Context,
+    pos: egui::Pos2,
+    size: egui::Vec2,
+) -> (egui::Pos2, egui::Vec2) {
+    let Some(work) = monitor_work_area(ctx, pos + size * 0.5) else {
+        return (pos, size);
+    };
+    clamp_rect_to(work, pos, size)
+}
+
 /// Сохраняет фактическую позицию/размер окна субтитров в config.toml.
 /// Вызывается с дебаунсом, чтобы не писать на диск на каждый кадр перетаскивания.
 fn save_geometry_if_changed(state: &SharedState, pos: [f32; 2], size: [f32; 2]) {
@@ -39,11 +151,12 @@ fn save_geometry_if_changed(state: &SharedState, pos: [f32; 2], size: [f32; 2]) 
         }
     }
     // Ширину раскрытой колонки Templates не сохраняем: при следующем запуске
-    // окно откроется в том же виде, а колонка добавит свою ширину сама.
+    // окно откроется в том же виде, а колонка добавит свою треть сама.
     let (saved_size, changed) = match state.config.read() {
         Ok(cfg) => {
             let saved_size = if cfg.subtitles.templates_open {
-                [(size[0] - PANEL_WIDTH).max(200.0), size[1]]
+                // Открытое окно = закрытое * 1.5 (колонка = треть окна).
+                [(size[0] * 2.0 / 3.0).max(200.0), size[1]]
             } else {
                 size
             };
@@ -144,18 +257,46 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
     // Позицию/размер из конфига применяем только при создании окна,
     // дальше окно остаётся там, куда его перетащил/растянул пользователь.
     let first_frame = !app.subtitles_viewport_ready;
+    // Начальная геометрия: если окно с открытой колонкой Templates не влезает
+    // в экран — уменьшаем ширину и сдвигаем, чтобы оно не ушло за края.
+    let mut init_pos = egui::pos2(pos[0], pos[1]);
+    let mut init_size = egui::vec2(
+        if tpl_open { size[0] * 1.5 } else { size[0] },
+        size[1],
+    );
+    if first_frame {
+        let (p, s) = clamp_window_rect(ctx, init_pos, init_size);
+        init_pos = p;
+        init_size = s;
+    }
+    // Ширина рабочей области нужна для min_inner_size и на первом, и на следующих
+    // кадрах — иначе ViewportBuilder на втором кадре поменяет MinInnerSize обратно
+    // на 680 и окно на узком экране не влезет.
+    let work_center = if first_frame {
+        init_pos + init_size * 0.5
+    } else {
+        ctx.input(|i| i.viewport().outer_rect)
+            .map(|r| r.center())
+            .unwrap_or(init_pos + init_size * 0.5)
+    };
+    let work_w = monitor_work_area(ctx, work_center)
+        .map(|w| w.width())
+        .unwrap_or(f32::INFINITY);
     let mut builder = egui::ViewportBuilder::default()
         .with_title("VoiceBridge Subtitles")
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()
         .with_resizable(true)
-        .with_min_inner_size(if tpl_open { [680.0, 120.0] } else { [360.0, 90.0] });
+        .with_min_inner_size(if tpl_open {
+            [680.0_f32.min(work_w), 120.0]
+        } else {
+            [360.0, 90.0]
+        });
     if first_frame {
-        let w = size[0] + if tpl_open { PANEL_WIDTH } else { 0.0 };
         builder = builder
-            .with_position(pos)
-            .with_inner_size([w, size[1]]);
+            .with_position([init_pos.x, init_pos.y])
+            .with_inner_size([init_size.x, init_size.y]);
     }
 
     let state = app.state.clone();
@@ -360,6 +501,12 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 let _ = cfg.save();
                             }
                         }
+                        if btn(ui, "−", 34.0)
+                            .on_hover_text("Свернуть окно (в панель задач)")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
                         if btn(ui, "A+", 44.0)
                             .on_hover_text("Увеличить шрифт субтитров")
                             .clicked()
@@ -426,21 +573,48 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                                 Err(_) => false,
                             };
                             // Расширяем/сужаем окно один раз по клику (не каждый кадр!).
-                            let cur = ctx
-                                .input(|i| i.viewport().inner_rect)
-                                .map(|r| r.size())
-                                .unwrap_or(egui::vec2(680.0, 220.0));
+                            let (cur_pos, cur_size) = ctx.input(|i| {
+                                let vp = i.viewport();
+                                let r = vp
+                                    .inner_rect
+                                    .or(vp.outer_rect)
+                                    .unwrap_or(egui::Rect::from_min_size(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::vec2(680.0, 220.0),
+                                    ));
+                                (r.min, r.size())
+                            });
+                            // Рабочая область монитора: окно с открытой колонкой не должно
+                            // вылезать за экран — ужимаем ширину и сдвигаем позицию.
+                            let work = monitor_work_area(ctx, cur_pos + cur_size * 0.5);
+                            let work_w = work.map(|w| w.width()).unwrap_or(f32::INFINITY);
+                            let work_h = work.map(|w| w.height()).unwrap_or(f32::INFINITY);
                             let (new_w, min_w, min_h) = if now_open {
-                                ((cur.x + PANEL_WIDTH).max(680.0), 680.0, 120.0)
+                                // Колонка Templates = треть окна => окно вырастает в 1.5 раза.
+                                (
+                                    (cur_size.x * 1.5).max(680.0).min(work_w),
+                                    680.0_f32.min(work_w),
+                                    120.0_f32.min(work_h),
+                                )
                             } else {
-                                ((cur.x - PANEL_WIDTH).max(360.0), 360.0, 90.0)
+                                (
+                                    (cur_size.x * 2.0 / 3.0).max(360.0).min(work_w.max(360.0)),
+                                    360.0_f32.min(work_w),
+                                    90.0_f32.min(work_h),
+                                )
                             };
+                            let new_h = cur_size.y.min(work_h);
+                            let (new_pos, _) =
+                                clamp_window_rect(ctx, cur_pos, egui::vec2(new_w, new_h));
                             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
                                 min_w, min_h,
                             )));
                             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                                new_w, cur.y,
+                                new_w, new_h,
                             )));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                egui::pos2(new_pos.x, new_pos.y),
+                            ));
                             if let Ok(mut until) = GEOM_SUSPEND_UNTIL.lock() {
                                 *until = Some(Instant::now() + Duration::from_millis(800));
                             }
@@ -494,12 +668,13 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     .unwrap_or_default();
 
                 if tpl_open {
-                    // Две колонки: слева живые субтитры, справа панель Templates.
+                    // Две колонки: слева живые субтитры, справа панель Templates (треть окна).
                     let total_w = ui.available_width();
                     let col_h = ui.available_height();
+                    let panel_w = panel_width(total_w);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let left_w = (total_w - PANEL_WIDTH - 6.0).max(120.0);
+                        let left_w = (total_w - panel_w - 6.0).max(120.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(left_w, col_h),
                             egui::Layout::top_down(egui::Align::Min),
@@ -513,7 +688,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                             .show(ui, |ui| {
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(
-                                        PANEL_WIDTH - 16.0,
+                                        panel_w - 16.0,
                                         (col_h - 16.0).max(40.0),
                                     ),
                                     egui::Layout::top_down(egui::Align::Min),
@@ -536,17 +711,102 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                 // Окно добавления/правки заготовки поверх окна субтитров.
                 templates_panel::render_dialog(ctx, &state, &rt, templates_ui);
 
+                // Изменение размера за любой край/угол окна (как у окна проводника):
+                // невидимые зоны захвата вдоль всех границ + видимая ручка в правом
+                // нижнем углу. Углы регистрируются после краёв и перекрывают их.
                 let rect = ctx.screen_rect();
-                let grip_size = 18.0_f32;
-                let grip_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.max.x - grip_size, rect.max.y - grip_size),
-                    rect.max,
-                );
-                let grip_resp = ui.interact(
-                    grip_rect,
-                    egui::Id::new("subtitle_resize_grip"),
-                    egui::Sense::click_and_drag(),
-                );
+                let edge = 5.0_f32;
+                let corner = 12.0_f32;
+                let zones = [
+                    (
+                        "subtitle_resize_n",
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x + corner, rect.min.y),
+                            egui::pos2(rect.max.x - corner, rect.min.y + edge),
+                        ),
+                        egui::ResizeDirection::North,
+                        egui::CursorIcon::ResizeVertical,
+                    ),
+                    (
+                        "subtitle_resize_s",
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x + corner, rect.max.y - edge),
+                            egui::pos2(rect.max.x - corner, rect.max.y),
+                        ),
+                        egui::ResizeDirection::South,
+                        egui::CursorIcon::ResizeVertical,
+                    ),
+                    (
+                        "subtitle_resize_w",
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x, rect.min.y + corner),
+                            egui::pos2(rect.min.x + edge, rect.max.y - corner),
+                        ),
+                        egui::ResizeDirection::West,
+                        egui::CursorIcon::ResizeHorizontal,
+                    ),
+                    (
+                        "subtitle_resize_e",
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.max.x - edge, rect.min.y + corner),
+                            egui::pos2(rect.max.x, rect.max.y - corner),
+                        ),
+                        egui::ResizeDirection::East,
+                        egui::CursorIcon::ResizeHorizontal,
+                    ),
+                    (
+                        "subtitle_resize_nw",
+                        egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(rect.min.x + corner, rect.min.y + corner),
+                        ),
+                        egui::ResizeDirection::NorthWest,
+                        egui::CursorIcon::ResizeNwSe,
+                    ),
+                    (
+                        "subtitle_resize_ne",
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.max.x - corner, rect.min.y),
+                            egui::pos2(rect.max.x, rect.min.y + corner),
+                        ),
+                        egui::ResizeDirection::NorthEast,
+                        egui::CursorIcon::ResizeNeSw,
+                    ),
+                    (
+                        "subtitle_resize_sw",
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x, rect.max.y - corner),
+                            egui::pos2(rect.min.x + corner, rect.max.y),
+                        ),
+                        egui::ResizeDirection::SouthWest,
+                        egui::CursorIcon::ResizeNeSw,
+                    ),
+                    (
+                        "subtitle_resize_se",
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.max.x - corner, rect.max.y - corner),
+                            rect.max,
+                        ),
+                        egui::ResizeDirection::SouthEast,
+                        egui::CursorIcon::ResizeNwSe,
+                    ),
+                ];
+                for (id, zone, dir, cursor) in zones {
+                    if zone.width() <= 1.0 || zone.height() <= 1.0 {
+                        continue;
+                    }
+                    let resp = ui.interact(
+                        zone,
+                        egui::Id::new(id),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if resp.hovered() || resp.dragged() {
+                        ctx.set_cursor_icon(cursor);
+                    }
+                    if resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                    }
+                }
 
                 let painter = ui.painter();
                 let stroke =
@@ -561,34 +821,62 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                         stroke,
                     );
                 }
-
-                if grip_resp.hovered() {
-                    ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-                }
-                if grip_resp.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(
-                        egui::ResizeDirection::SouthEast,
-                    ));
-                }
             });
 
             // Сохраняем фактическую геометрию окна (перетаскивание/изменение размера).
             // На первом кадре пропускаем: ViewportInfo мог ещё не отразить применённую позицию.
             if !first_frame {
-                let (outer, inner) = ctx.input(|i| {
+                let (outer, inner, minimized) = ctx.input(|i| {
                     let vp = i.viewport();
-                    (vp.outer_rect, vp.inner_rect)
+                    (vp.outer_rect, vp.inner_rect, vp.minimized)
                 });
-                if let Some(inner) = inner {
-                    let pos = outer
-                        .map(|r| [r.min.x, r.min.y])
-                        .unwrap_or([inner.min.x, inner.min.y]);
-                    let size = [inner.width(), inner.height()];
-                    save_geometry_if_changed(&state, pos, size);
+                // Свёрнутое окно отдаёт (-32000, -32000) / нулевой размер —
+                // не затираем сохранённую геометрию.
+                if minimized != Some(true) {
+                    if let Some(inner) = inner {
+                        let pos = outer
+                            .map(|r| [r.min.x, r.min.y])
+                            .unwrap_or([inner.min.x, inner.min.y]);
+                        let size = [inner.width(), inner.height()];
+                        save_geometry_if_changed(&state, pos, size);
+                    }
                 }
             }
         },
     );
 
     app.subtitles_viewport_ready = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work() -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1040.0))
+    }
+
+    #[test]
+    fn clamp_keeps_window_that_fits() {
+        let (p, s) = clamp_rect_to(work(), egui::pos2(100.0, 100.0), egui::vec2(600.0, 200.0));
+        assert_eq!(p, egui::pos2(100.0, 100.0));
+        assert_eq!(s, egui::vec2(600.0, 200.0));
+    }
+
+    #[test]
+    fn clamp_shifts_window_back_from_right_and_bottom_edges() {
+        // Окно у правого края: после раскрытия Templates вылезает вправо и вниз.
+        let (p, s) = clamp_rect_to(work(), egui::pos2(1400.0, 950.0), egui::vec2(1000.0, 200.0));
+        assert_eq!(s, egui::vec2(1000.0, 200.0));
+        assert_eq!(p, egui::pos2(920.0, 840.0));
+        assert!(p.x + s.x <= work().max.x);
+        assert!(p.y + s.y <= work().max.y);
+    }
+
+    #[test]
+    fn clamp_shrinks_window_wider_than_screen() {
+        let (p, s) = clamp_rect_to(work(), egui::pos2(-50.0, -20.0), egui::vec2(3000.0, 500.0));
+        assert_eq!(s, egui::vec2(1920.0, 500.0));
+        assert_eq!(p, egui::pos2(0.0, 0.0));
+    }
 }

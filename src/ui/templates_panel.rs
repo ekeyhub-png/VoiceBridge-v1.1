@@ -5,7 +5,7 @@ use crate::audio::play_preview_mp3;
 use crate::state::{PlayItem, SharedState};
 use crate::templates::{
     spawn_add_templates, spawn_edit_template, spawn_regenerate_template, voice_signature,
-    TemplateEvent, MAX_TEMPLATES,
+    CancelToken, TemplateEvent, MAX_TEMPLATES,
 };
 use eframe::egui;
 use std::fs;
@@ -16,8 +16,15 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc as tokio_mpsc;
 
-/// Ширина правой колонки Templates в окне субтитров.
-pub const PANEL_WIDTH: f32 = 330.0;
+/// Доля ширины окна субтитров, которую занимает колонка Templates (треть окна).
+pub const PANEL_FRACTION: f32 = 1.0 / 3.0;
+/// Минимальная ширина колонки, чтобы карточки оставались читаемыми.
+pub const PANEL_MIN_WIDTH: f32 = 220.0;
+
+/// Ширина правой колонки Templates при общей ширине окна субтитров `window_width`.
+pub fn panel_width(window_width: f32) -> f32 {
+    (window_width * PANEL_FRACTION).max(PANEL_MIN_WIDTH)
+}
 const FLASH_DURATION: Duration = Duration::from_millis(450);
 
 const COL_TEXT: egui::Color32 = egui::Color32::from_rgb(240, 244, 250);
@@ -43,6 +50,8 @@ pub struct TemplateDialog {
     pub busy: bool,
     pub status: String,
     pub error: Option<String>,
+    /// Токен отмены текущей фоновой генерации (есть, пока идёт генерация).
+    pub cancel_token: Option<Arc<CancelToken>>,
 }
 
 pub struct TemplatesUi {
@@ -50,6 +59,8 @@ pub struct TemplatesUi {
     pub dialog: Option<TemplateDialog>,
     /// id карточки, у которой сейчас открыто подтверждение удаления.
     pub confirm_delete: Option<String>,
+    /// Открыто подтверждение «Очистить все заготовки».
+    pub confirm_clear: bool,
     /// id последней отправленной заготовки и время клика (для «мигания»).
     pub flash: Option<(String, Instant)>,
     pub events_tx: Sender<TemplateEvent>,
@@ -63,6 +74,7 @@ impl TemplatesUi {
             edit_mode: false,
             dialog: None,
             confirm_delete: None,
+            confirm_clear: false,
             flash: None,
             events_tx: tx,
             events_rx: rx,
@@ -83,6 +95,7 @@ impl TemplatesUi {
                 TemplateEvent::Done { id } => {
                     let mut close_dialog = false;
                     if let Some(d) = self.dialog.as_mut() {
+                        d.cancel_token = None;
                         match &d.mode {
                             TemplateDialogMode::Edit { id: edit_id } if *edit_id == id => {
                                 if let Ok(store) = state.templates.read() {
@@ -106,8 +119,17 @@ impl TemplatesUi {
                 TemplateEvent::Error(msg) => {
                     if let Some(d) = self.dialog.as_mut() {
                         d.busy = false;
+                        d.cancel_token = None;
                         d.status.clear();
                         d.error = Some(msg);
+                    }
+                }
+                TemplateEvent::Cancelled => {
+                    if let Some(d) = self.dialog.as_mut() {
+                        d.busy = false;
+                        d.cancel_token = None;
+                        d.error = None;
+                        d.status = "Отменено".to_string();
                     }
                 }
             }
@@ -257,6 +279,8 @@ pub fn render_panel(
         Err(_) => (Vec::new(), Default::default(), Default::default()),
     };
     let dialog_busy = tui.dialog.as_ref().map(|d| d.busy).unwrap_or(false);
+    let any_busy = !busy.is_empty() || dialog_busy;
+    let mut clear_ui_clicked = false;
 
     ui.horizontal(|ui| {
         ui.label(
@@ -286,31 +310,87 @@ pub fn render_panel(
             if edit_resp.clicked() {
                 tui.edit_mode = !tui.edit_mode;
                 tui.confirm_delete = None;
-            }
-            let add_resp = ui
-                .add_enabled(
-                    !dialog_busy,
-                    egui::Button::new(
-                        egui::RichText::new("+ Добавить")
-                            .size(14.5)
-                            .color(egui::Color32::WHITE),
-                    )
-                    .fill(COL_ACCENT),
-                )
-                .on_hover_text("Добавить заготовку: RU → перевод EN → озвучка текущим голосом");
-            if add_resp.clicked() {
-                tui.confirm_delete = None;
-                tui.dialog = Some(TemplateDialog {
-                    mode: TemplateDialogMode::Add,
-                    ru: String::new(),
-                    en: String::new(),
-                    original_ru: String::new(),
-                    busy: false,
-                    status: String::new(),
-                    error: None,
-                });
+                tui.confirm_clear = false;
             }
         });
+    });
+    ui.add_space(4.0);
+    // Вторая строка: «Добавить» и «Очистить» — в узкой колонке (треть окна)
+    // все три кнопки в одну строку с заголовком не помещаются.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let add_resp = ui
+            .add_enabled(
+                !dialog_busy,
+                egui::Button::new(
+                    egui::RichText::new("+ Добавить")
+                        .size(14.5)
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(COL_ACCENT),
+            )
+            .on_hover_text("Добавить заготовку: RU → перевод EN → озвучка текущим голосом");
+        if add_resp.clicked() {
+            tui.confirm_delete = None;
+            tui.confirm_clear = false;
+            tui.dialog = Some(TemplateDialog {
+                mode: TemplateDialogMode::Add,
+                ru: String::new(),
+                en: String::new(),
+                original_ru: String::new(),
+                busy: false,
+                status: String::new(),
+                error: None,
+                cancel_token: None,
+            });
+        }
+        if tui.confirm_clear {
+            let can_clear = !items.is_empty() && !any_busy;
+            let do_clear = ui
+                .add_enabled(
+                    can_clear,
+                    egui::Button::new(
+                        egui::RichText::new("Точно очистить?")
+                            .size(14.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(220, 38, 38)),
+                )
+                .clicked();
+            let cancel = ui.small_button("Отмена").clicked();
+            if do_clear {
+                clear_ui_clicked = true;
+                if let Ok(mut store) = state.templates.write() {
+                    store.clear();
+                }
+                tui.flash = None;
+                tui.confirm_delete = None;
+                tui.confirm_clear = false;
+            } else if cancel {
+                clear_ui_clicked = true;
+                tui.confirm_clear = false;
+            }
+        } else {
+            let can_clear = !items.is_empty() && !any_busy;
+            let clear_resp = ui
+                .add_enabled(
+                    can_clear,
+                    egui::Button::new(
+                        egui::RichText::new("Очистить")
+                            .size(14.0)
+                            .color(COL_RED),
+                    )
+                    .fill(egui::Color32::from_rgb(72, 42, 46)),
+                )
+                .on_hover_text("Удалить все заготовки и их озвучку")
+                .on_disabled_hover_text("Нет заготовок для удаления или идёт генерация");
+            if clear_resp.clicked() {
+                tui.confirm_clear = true;
+                tui.confirm_delete = None;
+                clear_ui_clicked = true;
+            }
+        }
     });
     ui.add_space(6.0);
 
@@ -496,16 +576,20 @@ pub fn render_panel(
                                     );
                                 }
 
-                                if edit_mode {
+                                if edit_mode
+                                    || confirm_delete.as_deref() == Some(item.id.as_str())
+                                {
                                     ui.add_space(2.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.add_enabled_ui(!item_busy, |ui| {
-                                            if ui.small_button("Изменить").clicked() {
-                                                actions.push(CardAction::OpenEdit(
-                                                    item.id.clone(),
-                                                ));
-                                            }
-                                        });
+                                        if edit_mode {
+                                            ui.add_enabled_ui(!item_busy, |ui| {
+                                                if ui.small_button("Изменить").clicked() {
+                                                    actions.push(CardAction::OpenEdit(
+                                                        item.id.clone(),
+                                                    ));
+                                                }
+                                            });
+                                        }
                                         if confirm_delete.as_deref() == Some(item.id.as_str()) {
                                             let yes = ui.add(
                                                 egui::Button::new(
@@ -522,15 +606,14 @@ pub fn render_panel(
                                             if ui.small_button("Отмена").clicked() {
                                                 new_confirm = Some(None);
                                             }
-                                        } else if ui.small_button("Удалить").clicked() {
-                                            new_confirm = Some(Some(item.id.clone()));
                                         }
                                     });
                                 }
                             },
                         );
 
-                        // ▶ — предпрослушивание в наушники (собеседник не слышит).
+                        // ▶ — предпрослушивание в наушники (собеседник не слышит);
+                        // ✕ — удалить заготовку (с подтверждением в карточке).
                         ui.vertical(|ui| {
                             let play_btn = ui.add_sized(
                                 [32.0, 32.0],
@@ -546,6 +629,22 @@ pub fn render_panel(
                                 .clicked()
                             {
                                 actions.push(CardAction::Preview(item.id.clone()));
+                            }
+                            ui.add_space(4.0);
+                            let del_btn = ui
+                                .add_enabled(
+                                    !item_busy,
+                                    egui::Button::new(
+                                        egui::RichText::new("✕")
+                                            .size(13.0)
+                                            .color(COL_RED),
+                                    )
+                                    .fill(egui::Color32::from_rgb(72, 42, 46)),
+                                )
+                                .on_hover_text("Удалить заготовку");
+                            if del_btn.clicked() {
+                                new_confirm = Some(Some(item.id.clone()));
+                                tui.confirm_clear = false;
                             }
                         });
                     });
@@ -596,6 +695,7 @@ pub fn render_panel(
                         busy: false,
                         status: String::new(),
                         error: None,
+                        cancel_token: None,
                     });
                 }
             }
@@ -604,6 +704,7 @@ pub fn render_panel(
                     store.remove(&id);
                 }
                 tui.confirm_delete = None;
+                tui.confirm_clear = false;
                 if tui
                     .flash
                     .as_ref()
@@ -624,6 +725,10 @@ pub fn render_panel(
                 tui.confirm_delete = None;
             }
         }
+    }
+    // Подтверждение «Очистить» тоже сбрасывается при клике мимо его кнопок.
+    if tui.confirm_clear && clicked_anywhere && !clear_ui_clicked {
+        tui.confirm_clear = false;
     }
 
     // Затухание «мигания»: убираем устаревшую метку.
@@ -646,8 +751,8 @@ pub fn render_dialog(
     }
     let tx = tui.events_tx.clone();
     let mut close = false;
-    let mut start_add: Option<Vec<String>> = None;
-    let mut start_edit: Option<(String, String, String, bool)> = None;
+    let mut start_add: Option<(Vec<String>, Arc<CancelToken>)> = None;
+    let mut start_edit: Option<(String, String, String, bool, Arc<CancelToken>)> = None;
     let mut preview_id: Option<String> = None;
 
     if let Some(dialog) = tui.dialog.as_mut() {
@@ -768,13 +873,24 @@ pub fn render_dialog(
                                     .map(|l| l.trim().to_string())
                                     .filter(|l| !l.is_empty())
                                     .collect();
-                                start_add = Some(lines);
+                                if !lines.is_empty() {
+                                    let token = CancelToken::new();
+                                    dialog.cancel_token = Some(token.clone());
+                                    start_add = Some((lines, token));
+                                }
                             }
                             TemplateDialogMode::Edit { id } => {
                                 let ru = dialog.ru.trim().to_string();
                                 let ru_changed = ru != dialog.original_ru.trim();
-                                start_edit =
-                                    Some((id.clone(), ru, dialog.en.clone(), ru_changed));
+                                let token = CancelToken::new();
+                                dialog.cancel_token = Some(token.clone());
+                                start_edit = Some((
+                                    id.clone(),
+                                    ru,
+                                    dialog.en.clone(),
+                                    ru_changed,
+                                    token,
+                                ));
                             }
                         }
                         dialog.busy = true;
@@ -794,15 +910,29 @@ pub fn render_dialog(
                             preview_id = Some(id.clone());
                         }
                     }
-                    let close_label = if is_edit { "Закрыть" } else { "Отмена" };
+                    // Во время генерации кнопка остаётся активной и прерывает её.
+                    let (close_label, close_hover) = if dialog.busy {
+                        ("Отмена", "Прервать генерацию")
+                    } else if is_edit {
+                        ("Закрыть", "Закрыть окно")
+                    } else {
+                        ("Отмена", "Закрыть окно")
+                    };
                     if ui
-                        .add_enabled(
-                            !dialog.busy,
-                            egui::Button::new(egui::RichText::new(close_label).size(15.0)),
-                        )
+                        .add(egui::Button::new(
+                            egui::RichText::new(close_label).size(15.0),
+                        ))
+                        .on_hover_text(close_hover)
                         .clicked()
                     {
-                        close = true;
+                        if dialog.busy {
+                            if let Some(tok) = dialog.cancel_token.as_ref() {
+                                tok.cancel();
+                            }
+                            dialog.status = "Отмена…".to_string();
+                        } else {
+                            close = true;
+                        }
                     }
                 });
             });
@@ -811,12 +941,12 @@ pub fn render_dialog(
     if let Some(id) = preview_id {
         preview_template(state, &id);
     }
-    if let Some(lines) = start_add {
+    if let Some((lines, cancel)) = start_add {
         if !lines.is_empty() {
-            spawn_add_templates(state.clone(), rt, tx.clone(), lines);
+            spawn_add_templates(state.clone(), rt, tx.clone(), lines, cancel);
         }
     }
-    if let Some((id, ru, en, ru_changed)) = start_edit {
+    if let Some((id, ru, en, ru_changed, cancel)) = start_edit {
         if let Ok(mut store) = state.templates.write() {
             store.busy.insert(
                 id.clone(),
@@ -828,9 +958,21 @@ pub fn render_dialog(
             );
             store.errors.remove(&id);
         }
-        spawn_edit_template(state.clone(), rt, tx, id, ru, en, ru_changed);
+        spawn_edit_template(state.clone(), rt, tx, id, ru, en, ru_changed, cancel);
     }
     if close {
         tui.dialog = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_is_third_of_window_width() {
+        assert!((panel_width(900.0) - 300.0).abs() < 0.01);
+        assert!((panel_width(1906.0) - 1906.0 / 3.0).abs() < 0.01);
+        assert!(panel_width(300.0) >= PANEL_MIN_WIDTH);
     }
 }

@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 
 pub const MAX_TEMPLATES: usize = 5;
 const STORE_FILE: &str = "templates.json";
@@ -52,6 +54,48 @@ pub enum TemplateEvent {
     Progress(String),
     Done { id: String },
     Error(String),
+    Cancelled,
+}
+
+/// Токен отмены фоновой генерации заготовки.
+#[derive(Default)]
+pub struct CancelToken {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelToken {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        // notify_one сохраняет permit, если ожидающего ещё нет — сигнал не теряется.
+        self.notify.notify_one();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait(&self) {
+        while !self.is_cancelled() {
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// Ждёт future, но прерывает его при отмене. None — генерация отменена.
+async fn cancellable<F: std::future::Future>(cancel: &CancelToken, fut: F) -> Option<F::Output> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.wait() => None,
+        out = fut => Some(out),
+    }
 }
 
 pub fn templates_dir() -> PathBuf {
@@ -187,21 +231,26 @@ impl TemplateStore {
         write_atomic(&self.dir.join(file), bytes)
     }
 
+    /// Индекс самой старой заготовки по дате создания (при равных created_at —
+    /// первая в списке), не считая `except_id`.
+    fn oldest_index(&self, except_id: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != except_id)
+            .min_by_key(|(i, t)| (t.created_at, *i))
+            .map(|(i, _)| i)
+    }
+
     /// Добавляет заготовку. Если стало больше MAX_TEMPLATES — удаляет самую давно
-    /// добавленную (минимальный created_at), кроме только что добавленной.
+    /// добавленную (минимальный created_at), кроме только что добавленной:
+    /// при 5 заготовках 6-я вытесняет 1-ю, а не последнюю созданную.
     pub fn insert_and_evict(&mut self, tpl: Template) -> Vec<String> {
         let keep_id = tpl.id.clone();
         self.items.push(tpl);
         let mut evicted = Vec::new();
         while self.items.len() > MAX_TEMPLATES {
-            let victim = self
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.id != keep_id)
-                .min_by_key(|(_, t)| t.created_at)
-                .map(|(i, _)| i);
-            let Some(idx) = victim else {
+            let Some(idx) = self.oldest_index(&keep_id) else {
                 break;
             };
             let removed = self.items.remove(idx);
@@ -211,6 +260,21 @@ impl TemplateStore {
             evicted.push(removed.id);
         }
         evicted
+    }
+
+    /// Удаляет все заготовки и их mp3, сохраняет пустой список.
+    /// Возвращает количество удалённых заготовок.
+    pub fn clear(&mut self) -> usize {
+        let removed = self.items.len();
+        for t in self.items.drain(..) {
+            let _ = fs::remove_file(self.dir.join(&t.file));
+        }
+        self.busy.clear();
+        self.errors.clear();
+        if removed > 0 {
+            let _ = self.save();
+        }
+        removed
     }
 
     /// Удаляет заготовку и её mp3, сохраняет список. Возвращает true, если была удалена.
@@ -284,11 +348,16 @@ pub fn spawn_add_templates(
     rt: &Handle,
     tx: Sender<TemplateEvent>,
     lines: Vec<String>,
+    cancel: Arc<CancelToken>,
 ) {
     rt.spawn(async move {
         let total = lines.len();
         let mut last_id = String::new();
         for (i, line) in lines.iter().enumerate() {
+            if cancel.is_cancelled() {
+                let _ = tx.send(TemplateEvent::Cancelled);
+                return;
+            }
             let prefix = if total > 1 {
                 format!("Фраза {}/{}: ", i + 1, total)
             } else {
@@ -302,22 +371,38 @@ pub fn spawn_add_templates(
                     return;
                 }
             };
-            let en = match translate_template_text(&cfg, line).await {
-                Ok(e) => e,
-                Err(e) => {
+            let en = match cancellable(&cancel, translate_template_text(&cfg, line)).await {
+                None => {
+                    let _ = tx.send(TemplateEvent::Cancelled);
+                    return;
+                }
+                Some(Ok(e)) => e,
+                Some(Err(e)) => {
                     let _ =
                         tx.send(TemplateEvent::Error(format!("{}перевод: {}", prefix, e)));
                     return;
                 }
             };
+            if cancel.is_cancelled() {
+                let _ = tx.send(TemplateEvent::Cancelled);
+                return;
+            }
             let _ = tx.send(TemplateEvent::Progress(format!("{}озвучка…", prefix)));
-            let syn = match synthesize_template_speech(&cfg, &en).await {
-                Ok(s) => s,
-                Err(e) => {
+            let syn = match cancellable(&cancel, synthesize_template_speech(&cfg, &en)).await {
+                None => {
+                    let _ = tx.send(TemplateEvent::Cancelled);
+                    return;
+                }
+                Some(Ok(s)) => s,
+                Some(Err(e)) => {
                     let _ = tx.send(TemplateEvent::Error(format!("{}озвучка: {}", prefix, e)));
                     return;
                 }
             };
+            if cancel.is_cancelled() {
+                let _ = tx.send(TemplateEvent::Cancelled);
+                return;
+            }
             let id = new_id();
             let file = format!("{}.mp3", id);
             let now = now_ms();
@@ -365,9 +450,20 @@ pub fn spawn_edit_template(
     ru: String,
     en_input: String,
     ru_changed: bool,
+    cancel: Arc<CancelToken>,
 ) {
     rt.spawn(async move {
         set_busy(&state, &id, "Перевод…");
+        let finish_cancel = |state: &SharedState, id: &str, tx: &Sender<TemplateEvent>| {
+            if let Ok(mut store) = state.templates.write() {
+                store.busy.remove(id);
+            }
+            let _ = tx.send(TemplateEvent::Cancelled);
+        };
+        if cancel.is_cancelled() {
+            finish_cancel(&state, &id, &tx);
+            return;
+        }
         let cfg = match cfg_snapshot(&state) {
             Ok(c) => c,
             Err(e) => {
@@ -381,9 +477,13 @@ pub fn spawn_edit_template(
         };
         let en = if ru_changed {
             let _ = tx.send(TemplateEvent::Progress("Перевод…".to_string()));
-            match translate_template_text(&cfg, &ru).await {
-                Ok(e) => e,
-                Err(e) => {
+            match cancellable(&cancel, translate_template_text(&cfg, &ru)).await {
+                None => {
+                    finish_cancel(&state, &id, &tx);
+                    return;
+                }
+                Some(Ok(e)) => e,
+                Some(Err(e)) => {
                     let msg = format!("Перевод: {}", e);
                     if let Ok(mut store) = state.templates.write() {
                         store.busy.remove(&id);
@@ -406,11 +506,19 @@ pub fn spawn_edit_template(
             e
         };
 
+        if cancel.is_cancelled() {
+            finish_cancel(&state, &id, &tx);
+            return;
+        }
         set_busy(&state, &id, "Озвучка…");
         let _ = tx.send(TemplateEvent::Progress("Озвучка…".to_string()));
-        let syn = match synthesize_template_speech(&cfg, &en).await {
-            Ok(s) => s,
-            Err(e) => {
+        let syn = match cancellable(&cancel, synthesize_template_speech(&cfg, &en)).await {
+            None => {
+                finish_cancel(&state, &id, &tx);
+                return;
+            }
+            Some(Ok(s)) => s,
+            Some(Err(e)) => {
                 let msg = format!("Озвучка: {}", e);
                 if let Ok(mut store) = state.templates.write() {
                     store.busy.remove(&id);
@@ -420,6 +528,10 @@ pub fn spawn_edit_template(
                 return;
             }
         };
+        if cancel.is_cancelled() {
+            finish_cancel(&state, &id, &tx);
+            return;
+        }
 
         let save_res = match state.templates.write() {
             Ok(mut store) => {
@@ -572,6 +684,72 @@ mod tests {
     }
 
     #[test]
+    fn sixth_template_evicts_first_not_last() {
+        let dir = tmp_dir("evict_first");
+        let mut store = TemplateStore::empty(dir.clone());
+        let base = now_ms();
+        for (i, id) in ["t1", "t2", "t3", "t4", "t5"].iter().enumerate() {
+            let t = tpl(id, base + i as i64 * 1000);
+            store.write_mp3(&t.file, b"mp3").unwrap();
+            assert!(store.insert_and_evict(t).is_empty());
+        }
+        let t6 = tpl("t6", base + 5000);
+        store.write_mp3(&t6.file, b"mp3").unwrap();
+        let evicted = store.insert_and_evict(t6);
+        assert_eq!(evicted, vec!["t1".to_string()]);
+        let ids: Vec<&str> = store.items.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t2", "t3", "t4", "t5", "t6"]);
+        assert!(!dir.join("t1.mp3").exists());
+        assert!(dir.join("t5.mp3").exists());
+        assert!(dir.join("t6.mp3").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evicts_oldest_even_if_list_is_not_sorted() {
+        let dir = tmp_dir("evict_unsorted");
+        let mut store = TemplateStore::empty(dir.clone());
+        // Порядок в списке не совпадает с датами создания.
+        for (id, ts) in [("new", 500), ("old", 100), ("mid", 300), ("m2", 200), ("m3", 400)] {
+            let t = tpl(id, ts);
+            store.write_mp3(&t.file, b"mp3").unwrap();
+            store.insert_and_evict(t);
+        }
+        let t = tpl("z", 600);
+        store.write_mp3(&t.file, b"mp3").unwrap();
+        assert_eq!(store.insert_and_evict(t), vec!["old".to_string()]);
+        assert!(store.get("old").is_none());
+        assert!(store.get("new").is_some());
+        assert_eq!(store.items.len(), MAX_TEMPLATES);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_removes_all_entries_and_files() {
+        let dir = tmp_dir("clear");
+        let mut store = TemplateStore::empty(dir.clone());
+        for (i, id) in ["c1", "c2", "c3"].iter().enumerate() {
+            let t = tpl(id, 10 + i as i64);
+            store.write_mp3(&t.file, b"mp3").unwrap();
+            store.insert_and_evict(t);
+        }
+        store.busy.insert("c1".to_string(), "Озвучка…".to_string());
+        store.errors.insert("c2".to_string(), "err".to_string());
+        store.save().unwrap();
+        assert_eq!(store.clear(), 3);
+        assert!(store.items.is_empty());
+        assert!(store.busy.is_empty());
+        assert!(store.errors.is_empty());
+        for id in ["c1", "c2", "c3"] {
+            assert!(!dir.join(format!("{}.mp3", id)).exists());
+        }
+        let reloaded = TemplateStore::load_from(dir.clone());
+        assert!(reloaded.items.is_empty());
+        assert_eq!(store.clear(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_load_roundtrip_and_orphan_cleanup() {
         let dir = tmp_dir("roundtrip");
         let mut store = TemplateStore::empty(dir.clone());
@@ -623,5 +801,42 @@ mod tests {
         let p = voice_signature(&cfg);
         cfg.tts.use_local_tts = !cfg.tts.use_local_tts;
         assert_ne!(p, voice_signature(&cfg));
+    }
+
+    #[tokio::test]
+    async fn cancel_token_is_idempotent_and_never_misses_signal() {
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+        // Повторная отмена и ожидание после отмены завершаются сразу.
+        token.cancel();
+        tokio::time::timeout(std::time::Duration::from_millis(100), token.wait())
+            .await
+            .expect("wait после cancel должен завершиться мгновенно");
+    }
+
+    #[tokio::test]
+    async fn cancellable_aborts_pending_future() {
+        let token = CancelToken::new();
+        let t = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            t.cancel();
+        });
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            cancellable(&token, std::future::pending::<()>()),
+        )
+        .await
+        .expect("cancellable должен завершиться по отмене");
+        assert!(res.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellable_returns_output_when_not_cancelled() {
+        let token = CancelToken::new();
+        let res = cancellable(&token, async { 42 }).await;
+        assert_eq!(res, Some(42));
     }
 }
