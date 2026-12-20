@@ -18,40 +18,29 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo build --release
-
-      - name: Show ort-sys diagnostics on failure
-        if: failure()
+      - name: Download ONNX Runtime (CPU, Windows x64)
         shell: pwsh
         run: |
-          rustc --version
-          cargo --version
-          $brs = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src" -Recurse -Filter "build.rs" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*ort-sys-2.0.0-rc.10*" } | Select-Object -First 1
-          if ($brs) {
-            Write-Host "=== $($brs.FullName) (lines 95-155) ==="
-            $lines = Get-Content $brs.FullName
-            $end = [Math]::Min(155, $lines.Count)
-            for ($i = 94; $i -lt $end; $i++) {
-              Write-Host ("{0,4}: {1}" -f ($i + 1), $lines[$i])
-            }
-          } else {
-            Write-Host "ort-sys build.rs not found"
-          }
-          Write-Host "=== target\release\build ==="
-          Get-ChildItem "target\release\build" -Depth 2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-          Write-Host "=== ort.pyke.io cache ==="
-          Get-ChildItem "$env:LOCALAPPDATA\ort.pyke.io" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-          Get-ChildItem "$env:USERPROFILE\.cache\ort.pyke.io" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          $ver = "1.20.1"
+          $zip = "onnxruntime-win-x64-$ver.zip"
+          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$ver/$zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath ort_dist -Force
+          $ortDir = (Resolve-Path "ort_dist/onnxruntime-win-x64-$ver").Path
+          "ORT_LIB_LOCATION=$ortDir/lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_SKIP_DOWNLOAD=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_PREFER_DYNAMIC_LINK=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_DIR=$ortDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build release binary
+        run: cargo build --release
 
       - name: Prepare release package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item target/release/voicebridge.exe dist/VoiceBridge.exe
-          Copy-Item target/release/*.dll dist/ -ErrorAction SilentlyContinue
+          Copy-Item "$env:ORT_DIR/lib/onnxruntime*.dll" dist/ -ErrorAction SilentlyContinue
           Copy-Item config.example.toml dist/config.toml
           Copy-Item README.md dist/README.md
 
