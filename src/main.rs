@@ -2,6 +2,7 @@
 
 mod audio;
 mod config;
+mod local_tts;
 mod net;
 mod state;
 mod templates;
@@ -25,6 +26,8 @@ fn main() -> eframe::Result<()> {
         .expect("Failed to create Tokio runtime");
 
     let (cfg, cfg_warn) = AppConfig::load_with_warning();
+    // Kokoro автозапуск: дочерний процесс в Job Object (умрёт вместе с VoiceBridge).
+    local_tts::maybe_start(&cfg.tts);
     let state = SharedState::new(cfg);
     if let Some(w) = cfg_warn {
         if let Ok(mut m) = state.status_message.write() {

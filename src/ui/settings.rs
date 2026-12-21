@@ -81,6 +81,10 @@ fn render_models_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
         ui.separator();
         ui.label(egui::RichText::new("Локальный TTS (Kokoro-82M / OpenAI-совместимый):").strong());
         ui.checkbox(&mut cfg.tts.use_local_tts, "Использовать локальный TTS вместо облачного");
+        ui.checkbox(
+            &mut cfg.tts.autostart_local_tts,
+            "Запускать Kokoro при старте VoiceBridge и останавливать при выходе",
+        );
         ui.horizontal(|ui| {
             ui.label("URL:");
             ui.add(egui::TextEdit::singleline(&mut cfg.tts.local_tts_url).desired_width(f32::INFINITY));
@@ -264,6 +268,23 @@ fn render_audio_keys_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
 }
 
 fn render_help_tab(app: &mut VoiceBridgeApp, ui: &mut egui::Ui) {
+    if ui
+        .button("📖 Открыть полное руководство (HELP.md)")
+        .on_hover_text("Подробная инструкция лежит рядом с VoiceBridge.exe")
+        .clicked()
+    {
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+        if let Some(dir) = dir {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", "HELP.md"])
+                .current_dir(dir)
+                .spawn();
+        }
+    }
+    ui.add_space(6.0);
+
     egui::CollapsingHeader::new("1. Настройка звука (VB-Cable)")
         .default_open(true)
         .show(ui, |ui| {

@@ -91,6 +91,18 @@ fn default_local_tts_voice() -> String {
     "bf_emma".to_string()
 }
 
+fn default_autostart_local_tts() -> bool {
+    true
+}
+
+fn default_local_tts_workdir() -> String {
+    r"C:\Tools\kokoro-tts".to_string()
+}
+
+fn default_local_tts_args() -> String {
+    "server.py".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtsConfig {
     pub voice: String,
@@ -102,6 +114,18 @@ pub struct TtsConfig {
     pub local_tts_url: String,
     #[serde(default = "default_local_tts_voice")]
     pub local_tts_voice: String,
+    /// Запускать Kokoro-сервер при старте VoiceBridge и останавливать при выходе/крахе.
+    #[serde(default = "default_autostart_local_tts")]
+    pub autostart_local_tts: bool,
+    /// Папка Kokoro-сервера (там лежат server.py, venv, models).
+    #[serde(default = "default_local_tts_workdir")]
+    pub local_tts_workdir: String,
+    /// Путь к python.exe из venv. Пусто — `<local_tts_workdir>\venv\Scripts\python.exe`.
+    #[serde(default)]
+    pub local_tts_python: String,
+    /// Аргументы запуска python (по умолчанию `server.py`).
+    #[serde(default = "default_local_tts_args")]
+    pub local_tts_args: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +211,10 @@ impl Default for AppConfig {
                 use_local_tts: false,
                 local_tts_url: default_local_tts_url(),
                 local_tts_voice: default_local_tts_voice(),
+                autostart_local_tts: default_autostart_local_tts(),
+                local_tts_workdir: default_local_tts_workdir(),
+                local_tts_python: String::new(),
+                local_tts_args: default_local_tts_args(),
             },
             subtitles: SubtitleConfig {
                 enabled: true,
@@ -322,5 +350,38 @@ impl AppConfig {
          4. Do not force a specific grammatical gender; follow only what is clear from the speaker's words.\n\
          5. If the audio contains only silence, background noise, breathing, laughter, clicks, or no actual speech, output strictly: [NO_SPEECH]"
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses_and_has_local_tts_defaults() {
+        let cfg: AppConfig =
+            toml::from_str(include_str!("../config.example.toml")).expect("config.example.toml должен парситься");
+        assert_eq!(cfg.tts.local_tts_url, "http://127.0.0.1:8880/v1/audio/speech");
+        assert_eq!(cfg.tts.local_tts_voice, "bf_emma");
+        assert!(cfg.tts.autostart_local_tts);
+        assert_eq!(cfg.tts.local_tts_workdir, r"C:\Tools\kokoro-tts");
+        assert_eq!(cfg.tts.local_tts_args, "server.py");
+    }
+
+    #[test]
+    fn old_config_without_new_tts_fields_still_parses() {
+        let old = include_str!("../config.example.toml")
+            .lines()
+            .filter(|l| !l.starts_with("autostart_local_tts")
+                && !l.starts_with("local_tts_workdir")
+                && !l.starts_with("local_tts_python")
+                && !l.starts_with("local_tts_args"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg: AppConfig = toml::from_str(&old).expect("старый конфиг без новых полей должен парситься");
+        assert!(cfg.tts.autostart_local_tts);
+        assert_eq!(cfg.tts.local_tts_workdir, r"C:\Tools\kokoro-tts");
+        assert!(cfg.tts.local_tts_python.is_empty());
+        assert_eq!(cfg.tts.local_tts_args, "server.py");
     }
 }

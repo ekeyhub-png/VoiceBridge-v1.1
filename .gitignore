@@ -1,0 +1,16 @@
+# Сборка
+target/
+dist/
+
+# Секреты и пользовательские данные
+config.toml
+config.toml.bak*
+*.bak-*
+install.log
+Templates/
+
+# Локальные артефакты
+*.zip
+__pycache__/
+venv/
+*.log

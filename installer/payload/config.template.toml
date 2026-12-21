@@ -1,0 +1,71 @@
+# VoiceBridge v1.0 Configuration
+
+proxy = "socks5://127.0.0.1:1080"
+use_proxy = false
+auto_fallback = true
+active_model_index = 0
+active_preset_index = -1 # -1 = базовый перевод без пресета
+speaker_gender = "auto"  # "auto" | "male" | "female"
+groq_api_key = ""
+incoming_api_key = ""
+
+[audio]
+input_device = ""
+output_device = "CABLE Input (VB-Audio Virtual Cable)"
+loopback_device = ""
+loopback_pause_ms = 700
+loopback_threshold = 0.015
+loopback_max_sec = 10
+vad_mode = true          # true = Авто (VAD), false = Push-to-Talk
+vad_pause_ms = 1200
+vad_threshold = 0.025
+queue_limit = 3          # 1..8
+
+[tts]
+voice = "en-US-AvaNeural"
+pitch_hz = -10
+rate_percent = -5
+use_local_tts = false
+local_tts_url = "http://127.0.0.1:8880/v1/audio/speech"
+local_tts_voice = "bf_emma"
+autostart_local_tts = true
+local_tts_workdir = 'C:\Tools\kokoro-tts'
+local_tts_python = ""
+local_tts_args = "server.py"
+
+[subtitles]
+enabled = true
+font_size = 24.0
+bg_opacity = 0.45
+max_lines = 5
+pos = [420.0, 780.0]
+size = [680.0, 220.0]
+templates_open = false   # правая колонка Templates в окне субтитров
+
+[hotkeys]
+toggle_translate = "F8"
+push_to_talk = "Alt"
+reset_queue = "F9"
+toggle_subtitles = "F10"
+passthrough = "F7"
+
+[[models]]
+name = "Gemma 4 31B (AI Studio)"
+provider = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model_id = "gemma-4-31b-it"
+api_key = ""
+
+[[models]]
+name = "Groq Llama 3.3 70B"
+provider = "openai_compat"
+base_url = "https://api.groq.com/openai/v1"
+model_id = "llama-3.3-70b-versatile"
+api_key = ""
+
+[[models]]
+name = "DeepSeek Chat"
+provider = "openai_compat"
+base_url = "https://api.deepseek.com/v1"
+model_id = "deepseek-chat"
+api_key = ""

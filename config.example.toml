@@ -25,6 +25,13 @@ queue_limit = 3          # 1..8
 voice = "en-US-AvaNeural"
 pitch_hz = -10
 rate_percent = -5
+use_local_tts = false
+local_tts_url = "http://127.0.0.1:8880/v1/audio/speech"
+local_tts_voice = "bf_emma"
+autostart_local_tts = true
+local_tts_workdir = 'C:\Tools\kokoro-tts'
+local_tts_python = ""
+local_tts_args = "server.py"
 
 [subtitles]
 enabled = true
