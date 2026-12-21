@@ -11,7 +11,7 @@
 ![STT](https://img.shields.io/badge/STT-Groq%20Whisper-FF4F00)
 ![Version](https://img.shields.io/badge/version-1.34-brightgreen)
 
-[📥 Скачать установщик](../../releases/latest) · [📖 Руководство пользователя](HELP.md) · [🧩 Заготовки](TEMPLATES.md) · [🛠 Аудит и план работ](ANALYSIS.md) · [⚙ config.example.toml](config.example.toml)
+[📥 Скачать установщик](https://github.com/ekeyhub-png/VoiceBridge-v1.1/releases/latest) · [📖 Руководство пользователя](HELP.md) · [🧩 Заготовки](TEMPLATES.md) · [🛠 Аудит и план работ](ANALYSIS.md) · [⚙ config.example.toml](config.example.toml)
 
 </div>
 
@@ -35,7 +35,7 @@
 
 ## 📥 Быстрая установка (Windows 10/11 x64)
 
-1. Скачай **`VoiceBridge-installer.zip`** со страницы [Releases](../../releases/latest).
+1. Скачай **`VoiceBridge-installer.zip`** со страницы [Releases](https://github.com/ekeyhub-png/VoiceBridge-v1.1/releases/latest).
 2. Распакуй архив целиком и запусти **`Install-VoiceBridge.cmd`**.
 3. Установщик:
    - проверит наличие **Python 3.11+** (рекомендуется 3.14 x64);
