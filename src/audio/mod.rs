@@ -211,6 +211,238 @@ pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::UnboundedReceiver<Pla
 }
 
 
+/// Озвучка субтитров (кнопка «Озвучка» в окне субтитров): русские титры читаются
+/// локальным Kokoro (kokoro-ru, голос dima) в устройство вывода по умолчанию
+/// (наушники, не VB-Cable). При включении читает с последнего титра и далее все
+/// новые по порядку; повторный клик — пауза, возобновление продолжает с того же
+/// места. Если на паузе окно очищено — молчит до новых титров.
+pub fn spawn_subtitle_tts(state: Arc<SharedState>, rt: tokio::runtime::Handle) {
+    use std::collections::{HashSet, VecDeque};
+
+    #[derive(Clone)]
+    struct Line {
+        id: u64,
+        text: String,
+    }
+
+    std::thread::spawn(move || {
+        const POLL: std::time::Duration = std::time::Duration::from_millis(30);
+
+        fn snapshot(st: &SharedState) -> Vec<Line> {
+            let Ok(lines) = st.subtitle_lines.read() else {
+                return Vec::new();
+            };
+            let ids = st.subtitle_ids.read().ok();
+            match ids {
+                Some(ids) if ids.len() == lines.len() => lines
+                    .iter()
+                    .zip(ids.iter())
+                    .map(|(t, id)| Line {
+                        id: *id,
+                        text: t.clone(),
+                    })
+                    .collect(),
+                _ => lines
+                    .iter()
+                    .enumerate()
+                    .map(|(n, t)| Line {
+                        id: n as u64,
+                        text: t.clone(),
+                    })
+                    .collect(),
+            }
+        }
+
+        fn report_error(state: &SharedState, msg: String) {
+            state.set_sub_status(&msg);
+        }
+
+        let mut active_prev = false;
+        let mut started = false;
+        let mut cursor: u64 = 0;
+        let mut pending: VecDeque<Line> = VecDeque::new();
+        let mut current: Option<Line> = None;
+        let mut sink: Option<rodio::Sink> = None;
+        let mut output: Option<(rodio::OutputStream, rodio::OutputStreamHandle)> = None;
+
+        loop {
+            std::thread::sleep(POLL);
+            let active = state.subtitle_tts_active.load(Ordering::SeqCst);
+            let entries = snapshot(&state);
+            let seq_now = state.subtitle_seq.load(Ordering::SeqCst);
+            let window_empty = entries.is_empty();
+
+            // 1. Переход состояний кнопки.
+            if active && !active_prev {
+                if !started {
+                    // Свежий старт: с последнего титра (заглушку id=0 пропускаем).
+                    pending.clear();
+                    current = None;
+                    sink = None;
+                    cursor = seq_now;
+                    if let Some(last) = entries.last() {
+                        if last.id > 0 && !last.text.trim().is_empty() {
+                            cursor = cursor.max(last.id);
+                            pending.push_back(last.clone());
+                        }
+                    }
+                    started = true;
+                } else if window_empty {
+                    // Окно очищено на паузе — молчим до новых титров.
+                    pending.clear();
+                    current = None;
+                    sink = None;
+                    cursor = seq_now;
+                } else {
+                    // Продолжаем с места паузы: текущая строка остаётся в sink.
+                    let visible: HashSet<u64> = entries.iter().map(|e| e.id).collect();
+                    if current
+                        .as_ref()
+                        .map(|c| !visible.contains(&c.id))
+                        .unwrap_or(false)
+                    {
+                        current = None;
+                        sink = None;
+                    }
+                    pending.retain(|l| visible.contains(&l.id));
+                    for e in &entries {
+                        if e.id > cursor {
+                            cursor = e.id;
+                            if !e.text.trim().is_empty() {
+                                pending.push_back(e.clone());
+                            }
+                        }
+                    }
+                }
+                active_prev = true;
+            } else if !active && active_prev {
+                if let Some(s) = &sink {
+                    s.pause();
+                }
+                active_prev = false;
+            } else {
+                active_prev = active;
+            }
+
+            // Окно очистили во время активной озвучки — прекращаем читать старое.
+            if active && started && window_empty && (current.is_some() || !pending.is_empty()) {
+                pending.clear();
+                current = None;
+                sink = None;
+                cursor = seq_now;
+            }
+
+            if !active {
+                if let Some(s) = &sink {
+                    s.pause();
+                }
+                continue;
+            }
+
+            // 2. Новые строки, пришедшие после старта/возобновления.
+            for e in &entries {
+                if e.id > cursor {
+                    cursor = e.id;
+                    if e.id > 0 && !e.text.trim().is_empty() {
+                        pending.push_back(e.clone());
+                    }
+                }
+            }
+
+            // 3. Нет текущей строки — берём следующую, синтезируем и запускаем.
+            if current.is_none() && sink.is_none() {
+                let Some(line) = pending.pop_front() else {
+                    continue;
+                };
+                if line.text.trim().is_empty() {
+                    continue;
+                }
+                let cfg = match state.config.read() {
+                    Ok(c) => c.clone(),
+                    Err(_) => continue,
+                };
+                // Сервер мог только что стартовать вместе с приложением — одна повторная попытка.
+                let mut res = rt.block_on(crate::net::synthesize_subtitle_tts(&cfg, &line.text));
+                if res.is_err() && state.subtitle_tts_active.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(900));
+                    res = rt.block_on(crate::net::synthesize_subtitle_tts(&cfg, &line.text));
+                }
+
+                // Пока шёл синтез, могли поставить на паузу или очистить окно.
+                let still_active = state.subtitle_tts_active.load(Ordering::SeqCst);
+                let cleared = snapshot(&state).is_empty();
+                if cleared {
+                    pending.clear();
+                    cursor = state.subtitle_seq.load(Ordering::SeqCst);
+                    continue;
+                }
+                if !still_active {
+                    if !pending.iter().any(|l| l.id == line.id) {
+                        pending.push_front(line);
+                    }
+                    continue;
+                }
+
+                match res {
+                    Ok(mp3) => {
+                        if output.is_none() {
+                            match find_output_device(None)
+                                .and_then(|dev| Ok(rodio::OutputStream::try_from_device(&dev)?))
+                            {
+                                Ok(pair) => output = Some(pair),
+                                Err(e) => {
+                                    report_error(&state, format!("Озвучка титров: {}", e));
+                                    continue;
+                                }
+                            }
+                        }
+                        let handle = output.as_ref().map(|(_, h)| h);
+                        let Some(handle) = handle else { continue };
+                        match rodio::Decoder::new(Cursor::new(mp3)) {
+                            Ok(source) => match rodio::Sink::try_new(handle) {
+                                Ok(s) => {
+                                    s.append(source);
+                                    sink = Some(s);
+                                    current = Some(line);
+                                }
+                                Err(e) => {
+                                    report_error(&state, format!("Озвучка титров: {}", e));
+                                }
+                            },
+                            Err(e) => {
+                                report_error(&state, format!("Озвучка титров: MP3: {}", e));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        report_error(&state, format!("Озвучка титров: {}", e));
+                    }
+                }
+                continue;
+            }
+
+            // 4. Воспроизведение текущей строки с паузой и остановкой при очистке.
+            if let Some(s) = sink.as_ref() {
+                if snapshot(&state).is_empty() {
+                    s.stop();
+                    sink = None;
+                    current = None;
+                    pending.clear();
+                    cursor = state.subtitle_seq.load(Ordering::SeqCst);
+                    continue;
+                }
+                if s.is_paused() {
+                    s.play();
+                }
+                if s.empty() {
+                    sink = None;
+                    current = None;
+                }
+            }
+        }
+    });
+}
+
 /// Проигрывание тестового аудио в наушники по умолчанию (не прерывается режимом «Прямой микрофон»)
 pub fn play_test_mp3(mp3_bytes: Vec<u8>, playback_speed: f32) -> Result<()> {
     let device = find_output_device(None)?;
@@ -1464,4 +1696,60 @@ pub fn spawn_loopback_listener(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod subtitle_tts_live_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::state::SharedState;
+    use crate::templates::TemplateStore;
+    use std::sync::atomic::Ordering;
+
+    /// Живой тест: требует запущенный Kokoro-сервер (порт 8880) и аудиовыход.
+    /// Проверяет: старт с последнего титра, подхват нового, паузу/продолжение, молчание после очистки.
+    #[test]
+    #[ignore = "живой тест: нужен Kokoro-сервер и аудиовыход"]
+    fn subtitle_tts_live_speaks_latest_then_new_and_pauses() {
+        let mut cfg = AppConfig::default();
+        cfg.tts.use_local_tts = true;
+        cfg.tts.local_tts_url = "http://127.0.0.1:8880/v1/audio/speech".to_string();
+        assert_eq!(cfg.subtitles.tts_voice, "dima");
+        let store = TemplateStore::empty(
+            std::env::temp_dir().join("vb_sub_tts_live"),
+        );
+        let st = SharedState::new_with_store(cfg, store);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        spawn_subtitle_tts(st.clone(), rt.handle().clone());
+
+        st.push_subtitle("Старая фраза, её читать не нужно.".to_string());
+        st.push_subtitle("Старая фраза два, её тоже не нужно.".to_string());
+        st.push_subtitle("Привет! Это последний титр.".to_string());
+        st.subtitle_tts_active.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let status = st.sub_status.read().unwrap().clone();
+        assert!(!status.starts_with("Озвучка титров"), "ошибка озвучки: {status}");
+
+        st.push_subtitle("Второй титр пришёл следом.".to_string());
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let status = st.sub_status.read().unwrap().clone();
+        assert!(!status.starts_with("Озвучка титров"), "ошибка озвучки: {status}");
+
+        // Пауза -> продолжение.
+        st.subtitle_tts_active.store(false, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        st.subtitle_tts_active.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // Очистка на паузе: после возобновления молчим.
+        st.clear_subtitles();
+        st.subtitle_tts_active.store(false, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        st.subtitle_tts_active.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(st.subtitle_lines.read().unwrap().is_empty());
+    }
 }

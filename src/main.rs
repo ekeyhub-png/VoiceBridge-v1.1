@@ -8,7 +8,7 @@ mod state;
 mod templates;
 mod ui;
 
-use crate::audio::{encode_ogg_vorbis_normalized, list_audio_devices, spawn_loopback_listener, spawn_mic_listener, spawn_passthrough_output, spawn_player};
+use crate::audio::{encode_ogg_vorbis_normalized, list_audio_devices, spawn_loopback_listener, spawn_mic_listener, spawn_passthrough_output, spawn_player, spawn_subtitle_tts};
 use crate::config::AppConfig;
 use crate::net::{synthesize_edge_tts_with_diag, transcribe_audio, translate_audio_gemini_direct, translate_incoming_audio_gemini, translate_with_router};
 use crate::state::{PlayItem, SharedState, StageStatus};
@@ -101,6 +101,9 @@ fn main() -> eframe::Result<()> {
 
     // Воркер воспроизведения (строгая FIFO-очередь в VB-Cable, постоянный аудиовыход)
     spawn_player(state.clone(), play_rx);
+
+    // Озвучка субтитров (кнопка «Озвучка» в окне субтитров, русский Kokoro dima)
+    spawn_subtitle_tts(state.clone(), rt.handle().clone());
 
     // Воркер сетевого конвейера (STT -> LLM -> Edge TTS)
     let play_tx_ui = play_tx.clone();
@@ -289,7 +292,7 @@ fn main() -> eframe::Result<()> {
         // что даёт ~100% одного ядра в простое; SwapInterval::DontWait убирает этот спин.
         vsync: false,
         viewport: egui::ViewportBuilder::default()
-            .with_title("VoiceBridge v1.34")
+            .with_title("VoiceBridge v1.35")
             .with_icon(app_icon)
             .with_transparent(true)
             .with_inner_size([430.0, 820.0])

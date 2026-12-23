@@ -9,7 +9,7 @@
 ![UI](https://img.shields.io/badge/UI-egui%200.29-1f6feb)
 ![TTS](https://img.shields.io/badge/TTS-Kokoro--82M%20%7C%20Edge%20TTS-8A2BE2)
 ![STT](https://img.shields.io/badge/STT-Groq%20Whisper-FF4F00)
-![Version](https://img.shields.io/badge/version-1.34-brightgreen)
+![Version](https://img.shields.io/badge/version-1.35-brightgreen)
 
 [📥 Скачать установщик](https://github.com/ekeyhub-png/VoiceBridge-v1.1/releases/latest) · [📖 Руководство пользователя](HELP.md) · [🧩 Заготовки](TEMPLATES.md) · [🛠 Аудит и план работ](ANALYSIS.md) · [⚙ config.example.toml](config.example.toml)
 
@@ -23,6 +23,7 @@
 
 - **Перевод речи в реальном времени (RU → EN)** — говоришь в микрофон, собеседник в Discord / Telegram / игре слышит английскую озвучку.
 - **Живые субтитры (EN → RU)** — захват звука собеседника (WASAPI loopback) и полупрозрачное окно субтитров поверх экрана.
+- **Озвучка субтитров** — кнопка «Озвучка» в окне субтитров читает русские титры вслух (Kokoro-RU, мужской голос `dima`) в наушники, начиная с последнего титра; повторный клик — пауза с продолжением с того же места; настройка тона (±6 полутонов) и скорости в панели ⚙.
 - **Локальный TTS Kokoro-82M** — озвучка без интернета и без лимитов: 54 голоса, выбор голоса и тона (`pitch_hz`), быстрый CPU-инференс (ONNX).
 - **Автозапуск Kokoro** — VoiceBridge сам поднимает локальный TTS-сервер при старте и гарантированно останавливает его при выходе или крахе (Job Object Windows). Сервер, запущенный вручную, не трогается.
 - **Облачные фоллбэки** — Edge TTS (с поддержкой pitch), при недоступности — Google TTS; распознавание Whisper на Groq; перевод на Gemini / Gemma 4 / Groq Llama / DeepSeek с авто-переключением моделей.

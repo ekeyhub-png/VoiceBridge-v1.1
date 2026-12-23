@@ -284,6 +284,24 @@ fn local_tts_client() -> Result<&'static Client> {
         .ok_or_else(|| anyhow!("Не удалось создать HTTP-клиент локального TTS"))
 }
 
+/// Клиент для русского Kokoro (kokoro-ru): первый запрос лениво грузит модель и
+/// RUAccent на сервере, поэтому таймаут больше, чем у обычного локального TTS.
+fn local_ru_tts_client() -> Result<&'static Client> {
+    static LOCAL_RU_TTS_CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = LOCAL_RU_TTS_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(90))
+        .build()?;
+    let _ = LOCAL_RU_TTS_CLIENT.set(client);
+    LOCAL_RU_TTS_CLIENT
+        .get()
+        .ok_or_else(|| anyhow!("Не удалось создать HTTP-клиент локального TTS"))
+}
+
 static CACHED_GEMINI_MODELS: RwLock<Vec<(String, Vec<String>)>> = RwLock::new(Vec::new());
 
 /// Автоматически запрашивает у Google AI Studio список актуальных моделей для конкретного ключа,
@@ -831,6 +849,43 @@ async fn synthesize_local_openai_tts(
     let bytes = resp.bytes().await?.to_vec();
     if bytes.is_empty() {
         return Err(anyhow!("Local TTS вернул пустой ответ"));
+    }
+    Ok(bytes)
+}
+
+/// Синтез русской фразы локальным Kokoro (kokoro-ru, голос `subtitles.tts_voice`,
+/// по умолчанию `dima`) через тот же OpenAI-совместимый endpoint.
+pub async fn synthesize_subtitle_tts(cfg: &AppConfig, text: &str) -> Result<Vec<u8>> {
+    let url = cfg.tts.local_tts_url.trim();
+    if url.is_empty() {
+        return Err(anyhow!("Local TTS URL не задан"));
+    }
+    let voice = if cfg.subtitles.tts_voice.trim().is_empty() {
+        "dima"
+    } else {
+        cfg.subtitles.tts_voice.trim()
+    };
+    let speed = cfg.subtitles.tts_speed.clamp(0.5, 2.0);
+    // Сервер Kokoro переводит pitch_hz в полутоны как hz / 8 (максимум ±6 полутонов).
+    let pitch_hz = cfg.subtitles.tts_pitch_st.clamp(-6.0, 6.0) * 8.0;
+    let body = serde_json::json!({
+        "model": "kokoro-ru",
+        "input": text,
+        "voice": voice,
+        "response_format": "mp3",
+        "speed": speed,
+        "pitch_hz": pitch_hz
+    });
+    let client = local_ru_tts_client()?;
+    let resp = client.post(url).json(&body).send().await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let detail: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
+        return Err(anyhow!("Kokoro RU HTTP {}: {}", status, detail));
+    }
+    let bytes = resp.bytes().await?.to_vec();
+    if bytes.is_empty() {
+        return Err(anyhow!("Kokoro RU вернул пустой ответ"));
     }
     Ok(bytes)
 }

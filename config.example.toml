@@ -41,6 +41,9 @@ max_lines = 5
 pos = [420.0, 780.0]
 size = [680.0, 220.0]
 templates_open = false   # правая колонка Templates в окне субтитров
+tts_voice = "dima"       # голос kokoro-ru для кнопки «Озвучка» субтитров
+tts_speed = 1.0          # скорость озвучки субтитров (0.5..2.0)
+tts_pitch_st = 0.0       # тон голоса субтитров в полутонах: -6 (ниже) .. +6 (выше)
 
 [hotkeys]
 toggle_translate = "F8"

@@ -65,6 +65,18 @@ fn default_subtitle_max_lines() -> usize {
     5
 }
 
+fn default_subtitle_tts_voice() -> String {
+    "dima".to_string()
+}
+
+fn default_subtitle_tts_speed() -> f32 {
+    1.0
+}
+
+fn default_subtitle_tts_pitch_st() -> f32 {
+    0.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub input_device: String,
@@ -140,6 +152,15 @@ pub struct SubtitleConfig {
     /// Открыта ли правая колонка Templates в окне субтитров.
     #[serde(default)]
     pub templates_open: bool,
+    /// Голос kokoro-ru для озвучки субтитров (кнопка «Озвучка» в окне субтитров).
+    #[serde(default = "default_subtitle_tts_voice")]
+    pub tts_voice: String,
+    /// Скорость озвучки субтитров (1.0 — обычная).
+    #[serde(default = "default_subtitle_tts_speed")]
+    pub tts_speed: f32,
+    /// Тон (высота) голоса озвучки субтитров в полутонах: -6 (ниже) .. +6 (выше).
+    #[serde(default = "default_subtitle_tts_pitch_st")]
+    pub tts_pitch_st: f32,
 }
 
 fn default_passthrough_hotkey() -> String {
@@ -224,6 +245,9 @@ impl Default for AppConfig {
                 pos: [420.0, 780.0],
                 size: [680.0, 220.0],
                 templates_open: false,
+                tts_voice: default_subtitle_tts_voice(),
+                tts_speed: default_subtitle_tts_speed(),
+                tts_pitch_st: default_subtitle_tts_pitch_st(),
             },
             hotkeys: HotkeysConfig {
                 toggle_translate: "F8".to_string(),
@@ -366,6 +390,9 @@ mod tests {
         assert!(cfg.tts.autostart_local_tts);
         assert_eq!(cfg.tts.local_tts_workdir, r"C:\Tools\kokoro-tts");
         assert_eq!(cfg.tts.local_tts_args, "server.py");
+        assert_eq!(cfg.subtitles.tts_voice, "dima");
+        assert_eq!(cfg.subtitles.tts_speed, 1.0);
+        assert_eq!(cfg.subtitles.tts_pitch_st, 0.0);
     }
 
     #[test]
@@ -375,7 +402,10 @@ mod tests {
             .filter(|l| !l.starts_with("autostart_local_tts")
                 && !l.starts_with("local_tts_workdir")
                 && !l.starts_with("local_tts_python")
-                && !l.starts_with("local_tts_args"))
+                && !l.starts_with("local_tts_args")
+                && !l.starts_with("tts_voice")
+                && !l.starts_with("tts_speed")
+                && !l.starts_with("tts_pitch_st"))
             .collect::<Vec<_>>()
             .join("\n");
         let cfg: AppConfig = toml::from_str(&old).expect("старый конфиг без новых полей должен парситься");
@@ -383,5 +413,8 @@ mod tests {
         assert_eq!(cfg.tts.local_tts_workdir, r"C:\Tools\kokoro-tts");
         assert!(cfg.tts.local_tts_python.is_empty());
         assert_eq!(cfg.tts.local_tts_args, "server.py");
+        assert_eq!(cfg.subtitles.tts_voice, "dima");
+        assert_eq!(cfg.subtitles.tts_speed, 1.0);
+        assert_eq!(cfg.subtitles.tts_pitch_st, 0.0);
     }
 }

@@ -165,9 +165,11 @@ fn default_python_in(workdir: &Path) -> PathBuf {
 }
 
 /// Запускает Kokoro-сервер как дочерний процесс VoiceBridge, если это нужно.
+/// Сервер нужен и для локальной озвучки перевода (`use_local_tts`), и для кнопки
+/// «Озвучка» субтитров (kokoro-ru), поэтому достаточно `autostart_local_tts`.
 /// Ошибки только логируются: VoiceBridge продолжит работу и уйдёт на Edge/Google TTS.
 pub fn maybe_start(tts: &TtsConfig) {
-    if !tts.use_local_tts || !tts.autostart_local_tts {
+    if !tts.autostart_local_tts {
         return;
     }
     let Some(addr) = local_addr_from_url(&tts.local_tts_url) else {

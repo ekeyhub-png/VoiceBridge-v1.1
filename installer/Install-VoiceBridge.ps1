@@ -558,6 +558,12 @@ $script:KokoroModels = @(
 )
 $script:VoicesFile = [pscustomobject]@{ File = 'voices-v1.0.bin'; Size = 28214398; Title = 'голоса (27 МБ)'; Note = '54 голоса Kokoro (обязателен для работы)' }
 $script:ModelBaseUrl = 'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/'
+# Русский голос kokoro-ru (dima) для кнопки «Озвучка» в окне субтитров.
+$script:RuModelBaseUrl = 'https://huggingface.co/zaakirio/kokoro-ru/resolve/main/'
+$script:RuModelFiles = @(
+    [pscustomobject]@{ Url = 'onnx/model_dima_quantized.onnx'; File = 'model_dima_quantized.onnx'; Size = 138285044; Title = 'kokoro-ru dima (q8, 132 МБ)' }
+    [pscustomobject]@{ Url = 'voices/dima.bin'; File = 'dima.bin'; Size = 522240; Title = 'голос dima (0.5 МБ)' }
+)
 
 function Install-Kokoro {
     param([object]$PayloadPaths, [string]$PythonExe)
@@ -581,6 +587,16 @@ function Install-Kokoro {
             Copy-Item -LiteralPath $src -Destination $dst -Force
         }
     }
+    # Русский G2P для kokoro-ru: ru_g2p.py, конфиг словаря и acute-aware espeak-data.
+    $ruSrc = Join-Path $PayloadPaths.Kokoro 'ru'
+    $ruDst = Join-Path $KokoroDir 'ru'
+    if ($DryRun) { Write-Log ("[DryRun] копия каталога ru -> $ruDst") }
+    elseif (Test-Path $ruSrc) {
+        if (-not (Test-Path $ruDst)) { New-Item -ItemType Directory -Path $ruDst -Force | Out-Null }
+        Copy-Item -Path (Join-Path $ruSrc '*') -Destination $ruDst -Recurse -Force
+    } else {
+        Write-Log 'В payload нет каталога ru (русские голоса kokoro-ru недоступны)' 'WARN'
+    }
     Write-Log "Файлы сервера разложены в $KokoroDir"
 
     $venvDir = Join-Path $KokoroDir 'venv'
@@ -603,6 +619,7 @@ function Install-Kokoro {
     if ($DryRun) {
         Write-Log ("[DryRun] выполнили бы: `"$venvPy`" -m pip install -r `"$(Join-Path $KokoroDir 'requirements.txt')`"")
         Write-Log '[DryRun] спросили бы какие модели Kokoro ставить (1=FP32 310МБ, 2=FP16 169МБ, 3=INT8 88МБ, 4=все три; голоса 27МБ всегда) и скачали бы их в models\.'
+        Write-Log '[DryRun] скачали бы русскую модель kokoro-ru dima (132 МБ) и голос dima.bin (0.5 МБ) в models\ru\.'
         Write-Log '[DryRun] запустили бы smoke-тест Kokoro (health + синтез тестовой фразы).'
         return $true
     }
@@ -652,6 +669,15 @@ function Install-Kokoro {
         return $false
     }
 
+    # Русская модель kokoro-ru (голос dima) — для кнопки «Озвучка» субтитров.
+    $ruModelsDir = Join-Path $modelsDir 'ru'
+    foreach ($m in $script:RuModelFiles) {
+        $dest = Join-Path $ruModelsDir $m.File
+        if (-not (Download-File -Url ($script:RuModelBaseUrl + $m.Url) -Destination $dest -ExpectedSize $m.Size -Title $m.Title)) {
+            Write-Log ("Не удалось скачать русскую модель $($m.File) — озвучка субтитров работать не будет, остальное приложение работает.") 'WARN'
+        }
+    }
+
     # Smoke-тест: запускаем сервер (если порт свободен), проверяем /health и синтез, затем останавливаем.
     Write-Log 'Smoke-тест Kokoro-сервера (запуск, /health, синтез короткой фразы) ...'
     $portBusy = Test-PortOpen -Port 8880
@@ -685,6 +711,21 @@ function Install-Kokoro {
             Remove-Item $tmpMp3 -Force -ErrorAction SilentlyContinue
         } catch {
             Write-Log ("Синтез не прошёл: " + $_.Exception.Message) 'WARN'
+        }
+        try {
+            $ruMp3 = Join-Path $env:TEMP 'voicebridge_kokoro_ru_smoke.mp3'
+            $ruBody = @{
+                model = 'kokoro-ru'; input = 'Привет! Проверка русского голоса.'
+                voice = 'dima'; response_format = 'mp3'; speed = 1.0
+            } | ConvertTo-Json -Compress
+            Invoke-WebRequest -Uri 'http://127.0.0.1:8880/v1/audio/speech' -Method Post `
+                -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($ruBody)) `
+                -OutFile $ruMp3 -UseBasicParsing -TimeoutSec 120 | Out-Null
+            if ((Test-Path $ruMp3) -and (Get-Item $ruMp3).Length -gt 1000) { Write-Log 'Русский голос kokoro-ru (dima) работает.' 'OK' }
+            else { Write-Log 'Русский синтез вернул пустой файл.' 'WARN' }
+            Remove-Item $ruMp3 -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-Log ("Русский синтез не прошёл: " + $_.Exception.Message) 'WARN'
         }
     }
     if ($started) {

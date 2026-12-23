@@ -53,3 +53,6 @@ uritemplate==4.2.0
 uvicorn==0.58.0
 watchfiles==1.3.0
 websockets==17.4
+# Русские голоса kokoro-ru:RUAccent (ударения/омографы) + misaki (espeak-фонемизация)
+ruaccent==1.6.0
+misaki==0.7.4

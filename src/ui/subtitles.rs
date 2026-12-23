@@ -358,25 +358,42 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     let q_count = state.queue_count.load(Ordering::SeqCst);
 
                     // В узком окне (панель Templates свёрнута) подписи статусов заменяются
-                    // на цветные точки с подсказками, чтобы шапка не переполнялась.
-                    let wide_header = ui.available_width() >= 880.0;
-                    ui.colored_label(
+                    // на цветные точки с подсказками, кнопки компактнее, а индикатор
+                    // микрофона скрывается — шапка должна помещаться целиком.
+                    let header_w = ui.available_width();
+                    let wide_header = header_w >= 880.0;
+                    let narrow = header_w < 760.0;
+                    if narrow {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                    }
+                    let dot = |ui: &mut egui::Ui, color: egui::Color32, text: &str, tip: &str| {
+                        ui.label(
+                            egui::RichText::new(text)
+                                .color(color)
+                                .size(if wide_header { 14.0 } else { 12.0 }),
+                        )
+                        .on_hover_text(tip);
+                    };
+                    dot(
+                        ui,
                         status_color(routing.translate),
                         if wide_header { "● Перевод" } else { "●" },
-                    )
-                    .on_hover_text("Перевод");
-                    ui.label("→");
-                    ui.colored_label(
+                        "Перевод",
+                    );
+                    ui.label(egui::RichText::new("→").size(if wide_header { 14.0 } else { 12.0 }));
+                    dot(
+                        ui,
                         status_color(routing.tts),
                         if wide_header { "● Озвучка" } else { "●" },
-                    )
-                    .on_hover_text("Озвучка");
-                    ui.label("→");
-                    ui.colored_label(
+                        "Озвучка",
+                    );
+                    ui.label(egui::RichText::new("→").size(if wide_header { 14.0 } else { 12.0 }));
+                    dot(
+                        ui,
                         status_color(routing.send),
                         if wide_header { "● Отправка" } else { "●" },
-                    )
-                    .on_hover_text("Отправка");
+                        "Отправка",
+                    );
 
                     if q_count > 0 {
                         ui.add_space(6.0);
@@ -395,25 +412,23 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                         }
                     }
 
-                    ui.add_space(6.0);
+                    ui.add_space(if narrow { 2.0 } else { 6.0 });
                     let is_muted = state.muted.load(Ordering::Relaxed);
-                    let mute_btn = if is_muted {
-                        egui::Button::new(
-                            egui::RichText::new("Мьют")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(egui::Color32::from_rgb(220, 38, 38))
+                    let btn_h = 30.0;
+                    let btn_font = if narrow { 14.0 } else { 15.0 };
+                    let mute_btn = egui::Button::new(
+                        egui::RichText::new("Мьют")
+                            .size(btn_font)
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(if is_muted {
+                        egui::Color32::from_rgb(220, 38, 38)
                     } else {
-                        egui::Button::new(
-                            egui::RichText::new("Мьют")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(egui::Color32::from_rgb(66, 72, 84))
-                    };
+                        egui::Color32::from_rgb(66, 72, 84)
+                    });
                     let mute_resp = ui
-                        .add(mute_btn)
+                        .add_sized([if narrow { 50.0 } else { 60.0 }, btn_h], mute_btn)
                         .on_hover_text("Выключить микрофон (мьют)");
                     mark_left_button(&mute_resp, &mut left_buttons_span);
                     if mute_resp.clicked() {
@@ -422,72 +437,120 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
 
                     let pass_on = state.passthrough_active.load(Ordering::Relaxed);
                     let tts_gen = state.tts_generating.load(Ordering::Relaxed);
-                    let mode_btn = if tts_gen {
-                        egui::Button::new(
-                            egui::RichText::new("Генерация...")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(egui::Color32::from_rgb(220, 38, 38))
+                    let (mode_text, mode_color) = if tts_gen {
+                        ("Генерация...", egui::Color32::from_rgb(220, 38, 38))
                     } else if pass_on {
-                        egui::Button::new(
-                            egui::RichText::new("Перехват")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(egui::Color32::from_rgb(22, 163, 74))
+                        ("Перехват", egui::Color32::from_rgb(22, 163, 74))
                     } else {
-                        egui::Button::new(
-                            egui::RichText::new("Генерация")
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(egui::Color32::from_rgb(220, 38, 38))
+                        ("Генерация", egui::Color32::from_rgb(220, 38, 38))
                     };
+                    let mode_btn = egui::Button::new(
+                        egui::RichText::new(mode_text)
+                            .size(btn_font)
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(mode_color);
                     let mode_resp = ui
-                        .add(mode_btn)
+                        .add_sized([if narrow { 84.0 } else { 104.0 }, btn_h], mode_btn)
                         .on_hover_text("Зелёный: живой микрофон напрямую | Красный: перевод и генерация голоса");
                     mark_left_button(&mode_resp, &mut left_buttons_span);
                     if mode_resp.clicked() {
                         state.toggle_passthrough();
                     }
 
-                    let lvl = state.mic_level.read().map(|v| *v).unwrap_or(0.0);
-                    let (meter_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(44.0, 14.0), egui::Sense::hover());
-                    let mp = ui.painter();
-                    mp.rect_filled(meter_rect, 3.0, egui::Color32::from_rgb(30, 34, 42));
-                    let fill_w = (meter_rect.width() - 2.0_f32) * lvl.clamp(0.0, 1.0);
-                    if fill_w > 1.0_f32 {
-                        let fill_rect = egui::Rect::from_min_size(
-                            egui::pos2(meter_rect.min.x + 1.0_f32, meter_rect.min.y + 1.0_f32),
-                            egui::vec2(fill_w, meter_rect.height() - 2.0_f32),
+                    // Кнопка озвучки субтитров: зелёная — читает (с последнего титра),
+                    // красная — выключено/пауза. Повторный клик продолжает с того же места.
+                    let sub_tts_on = state.subtitle_tts_active.load(Ordering::Relaxed);
+                    let sub_tts_btn = egui::Button::new(
+                        egui::RichText::new("Озвучка")
+                            .size(btn_font)
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(if sub_tts_on {
+                        egui::Color32::from_rgb(22, 163, 74)
+                    } else {
+                        egui::Color32::from_rgb(220, 38, 38)
+                    });
+                    let sub_tts_resp = ui
+                        .add_sized([if narrow { 72.0 } else { 88.0 }, btn_h], sub_tts_btn)
+                        .on_hover_text(
+                            "Озвучивать субтитры (Kokoro, голос dima) с последнего титра; повторный клик — пауза",
                         );
-                        let meter_color = if is_muted {
-                            egui::Color32::GRAY
-                        } else if pass_on {
-                            egui::Color32::from_rgb(34, 197, 94)
-                        } else {
-                            egui::Color32::from_rgb(239, 68, 68)
-                        };
-                        mp.rect_filled(fill_rect, 2.0, meter_color);
+                    mark_left_button(&sub_tts_resp, &mut left_buttons_span);
+                    if sub_tts_resp.clicked() {
+                        state
+                            .subtitle_tts_active
+                            .fetch_xor(true, Ordering::SeqCst);
                     }
-                    mp.rect_stroke(
-                        meter_rect,
-                        3.0,
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 128, 140)),
-                    );
+
+                    // Панель настроек озвучки: тон (высота) голоса и скорость.
+                    let sub_tts_cfg_open = state.subtitle_tts_settings_open.load(Ordering::Relaxed);
+                    let gear_btn = egui::Button::new(
+                        egui::RichText::new("⚙")
+                            .size(if narrow { 14.0 } else { 15.0 })
+                            .color(if sub_tts_cfg_open {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgb(232, 236, 242)
+                            }),
+                    )
+                    .fill(if sub_tts_cfg_open {
+                        egui::Color32::from_rgb(22, 163, 74)
+                    } else {
+                        egui::Color32::from_rgb(66, 72, 84)
+                    });
+                    let gear_resp = ui
+                        .add_sized([if narrow { 28.0 } else { 32.0 }, btn_h], gear_btn)
+                        .on_hover_text("Тон (высота) голоса и скорость озвучки субтитров");
+                    mark_left_button(&gear_resp, &mut left_buttons_span);
+                    if gear_resp.clicked() {
+                        state
+                            .subtitle_tts_settings_open
+                            .fetch_xor(true, Ordering::SeqCst);
+                    }
+
+                    if !narrow {
+                        let lvl = state.mic_level.read().map(|v| *v).unwrap_or(0.0);
+                        let (meter_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(44.0, 14.0), egui::Sense::hover());
+                        let mp = ui.painter();
+                        mp.rect_filled(meter_rect, 3.0, egui::Color32::from_rgb(30, 34, 42));
+                        let fill_w = (meter_rect.width() - 2.0_f32) * lvl.clamp(0.0, 1.0);
+                        if fill_w > 1.0_f32 {
+                            let fill_rect = egui::Rect::from_min_size(
+                                egui::pos2(meter_rect.min.x + 1.0_f32, meter_rect.min.y + 1.0_f32),
+                                egui::vec2(fill_w, meter_rect.height() - 2.0_f32),
+                            );
+                            let meter_color = if is_muted {
+                                egui::Color32::GRAY
+                            } else if pass_on {
+                                egui::Color32::from_rgb(34, 197, 94)
+                            } else {
+                                egui::Color32::from_rgb(239, 68, 68)
+                            };
+                            mp.rect_filled(fill_rect, 2.0, meter_color);
+                        }
+                        mp.rect_stroke(
+                            meter_rect,
+                            3.0,
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 128, 140)),
+                        );
+                    }
 
                     let rtl_resp = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.x = if narrow { 3.0 } else { 5.0 };
                         // Обычные кнопки темы (с видимой заливкой и подсветкой при наведении),
-                        // просто чуть крупнее прежних.
+                        // просто чуть крупнее прежних. В узком окне — компактнее, чтобы всё влезло.
+                        let k = if narrow { 0.8 } else { 1.0 };
+                        let font = if narrow { 13.0 } else { 16.0 };
                         let btn = |ui: &mut egui::Ui, text: &str, w: f32| {
                             ui.add_sized(
-                                [w, 30.0],
+                                [w * k, 30.0],
                                 egui::Button::new(
                                     egui::RichText::new(text)
-                                        .size(16.0)
+                                        .size(font)
                                         .color(egui::Color32::from_rgb(232, 236, 242)),
                                 ),
                             )
@@ -543,10 +606,11 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                             }
                         }
                         // Кнопка Templates разворачивает/сворачивает правую колонку заготовок.
+                        let tpl_font = if narrow { 13.0 } else { 15.0 };
                         let tpl_btn = if tpl_open {
                             egui::Button::new(
                                 egui::RichText::new("Templates")
-                                    .size(15.0)
+                                    .size(tpl_font)
                                     .color(egui::Color32::WHITE)
                                     .strong(),
                             )
@@ -554,12 +618,12 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                         } else {
                             egui::Button::new(
                                 egui::RichText::new("Templates")
-                                    .size(15.0)
+                                    .size(tpl_font)
                                     .color(egui::Color32::from_rgb(232, 236, 242)),
                             )
                         };
                         if ui
-                            .add_sized([96.0, 30.0], tpl_btn)
+                            .add_sized([96.0 * k, 30.0], tpl_btn)
                             .on_hover_text("Заготовки: готовые озвученные фразы (показать/скрыть)")
                             .clicked()
                         {
@@ -623,6 +687,78 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     right_buttons_left_x = rtl_resp.response.rect.min.x;
                         })
                     });
+
+                // Панель настроек озвучки субтитров: высота голоса (полутоны) и скорость.
+                if state.subtitle_tts_settings_open.load(Ordering::Relaxed) {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(44, 48, 56))
+                        .inner_margin(egui::Margin {
+                            left: 10.0,
+                            right: 10.0,
+                            top: 4.0,
+                            bottom: 4.0,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Озвучка титров:")
+                                        .size(14.0)
+                                        .color(egui::Color32::from_rgb(205, 210, 220)),
+                                );
+                                let mut save_now = false;
+                                if let Ok(mut cfg) = state.config.write() {
+                                    ui.label(egui::RichText::new("Тон:").size(14.0));
+                                    let r_pitch = ui
+                                        .add(
+                                            egui::DragValue::new(&mut cfg.subtitles.tts_pitch_st)
+                                                .speed(0.1)
+                                                .range(-6.0..=6.0)
+                                                .fixed_decimals(1)
+                                                .suffix(" ст"),
+                                        )
+                                        .on_hover_text(
+                                            "Высота голоса: минус — ниже, плюс — выше (полутоны)",
+                                        );
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new("Скорость:").size(14.0));
+                                    let r_speed = ui
+                                        .add(
+                                            egui::DragValue::new(&mut cfg.subtitles.tts_speed)
+                                                .speed(0.02)
+                                                .range(0.6..=1.5)
+                                                .fixed_decimals(2)
+                                                .suffix("×"),
+                                        )
+                                        .on_hover_text(
+                                            "Скорость речи: применяется со следующего титра",
+                                        );
+                                    let dragging =
+                                        r_pitch.dragged() || r_speed.dragged();
+                                    if r_pitch.drag_stopped() || r_speed.drag_stopped() {
+                                        save_now = true;
+                                    }
+                                    if (r_pitch.changed() || r_speed.changed()) && !dragging {
+                                        save_now = true;
+                                    }
+                                    if save_now {
+                                        let _ = cfg.save();
+                                    }
+                                }
+                                if ui
+                                    .small_button("Сброс")
+                                    .on_hover_text("Вернуть тон 0 ст и скорость 1.00×")
+                                    .clicked()
+                                {
+                                    if let Ok(mut cfg) = state.config.write() {
+                                        cfg.subtitles.tts_pitch_st = 0.0;
+                                        cfg.subtitles.tts_speed = 1.0;
+                                        let _ = cfg.save();
+                                    }
+                                }
+                            });
+                        });
+                }
 
                 // Две drag-зоны в свободных местах шапки: слева от первой кнопки
                 // (область статусов) и в промежутке между левыми и правыми кнопками.

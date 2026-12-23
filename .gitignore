@@ -14,3 +14,5 @@ Templates/
 __pycache__/
 venv/
 *.log
+
+target-gnu/

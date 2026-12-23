@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import math
 import os
 import re
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -54,6 +56,15 @@ def _default_model_path() -> Path:
 
 MODEL_PATH = _default_model_path()
 VOICES_PATH = Path(os.getenv("KOKORO_VOICES", ROOT / "models" / "voices-v1.0.bin"))
+
+# Русские голоса kokoro-ru (порт Kokoro-82M: https://huggingface.co/zaakirio/kokoro-ru).
+# Отдельная ONNX-модель и фонемизация (RUAccent + espeak с ударениями). Грузятся
+# лениво при первом запросе русского голоса, чтобы не занимать RAM без надобности.
+RU_DIR = Path(os.getenv("KOKORO_RU_DIR", ROOT / "ru"))
+RU_MODELS_DIR = Path(os.getenv("KOKORO_RU_MODELS", ROOT / "models" / "ru"))
+RU_VOICES = {"dima": "dima.bin"}
+RU_MODEL_FILES = ("model_dima_quantized.onnx", "model_dima_fp16.onnx", "model_dima.onnx")
+RU_MAX_PHONEMES = 500
 # FP32-модель на CPU в 6-8 раз быстрее int8 (MatMulInteger без AVX-512 тормозит).
 # На i7-14650HX оптимум — 16 потоков (логические P-ядра: 8 P-cores x HT);
 # 24 потока медленнее из-за E-ядер, 4-8 недогружают P-ядра. На других CPU
@@ -113,6 +124,108 @@ def split_phonemes(phonemes: str, limit: int = MAX_PHONEMES) -> list[str]:
     if rest:
         chunks.append(rest)
     return chunks
+
+
+def _ru_model_path() -> Path | None:
+    for name in RU_MODEL_FILES:
+        candidate = RU_MODELS_DIR / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _ru_available() -> list[str]:
+    if _ru_model_path() is None:
+        return []
+    return [v for v, f in RU_VOICES.items() if (RU_MODELS_DIR / f).is_file()]
+
+
+def _ensure_ru_loaded() -> dict:
+    ru = state.get("ru")
+    if ru is not None:
+        return ru
+    import espeakng_loader
+    from phonemizer.backend.espeak.wrapper import EspeakWrapper
+
+    model_path = _ru_model_path()
+    if model_path is None:
+        raise FileNotFoundError(
+            f"Русская модель Kokoro не найдена в {RU_MODELS_DIR} (нужен один из: {', '.join(RU_MODEL_FILES)})"
+        )
+    voice_path = RU_MODELS_DIR / RU_VOICES["dima"]
+    if not voice_path.is_file():
+        raise FileNotFoundError(f"Не найден голос dima: {voice_path}")
+    config_path = RU_DIR / "kokoro-config.json"
+    if not (RU_DIR / "ru_g2p.py").is_file() or not config_path.is_file():
+        raise FileNotFoundError(f"Не найдены файлы русского G2P в {RU_DIR} (ru_g2p.py, kokoro-config.json)")
+
+    if str(RU_DIR) not in sys.path:
+        sys.path.insert(0, str(RU_DIR))
+    # Библиотеку espeak задаёт espeakng-loader, а acute-aware данные и словарь — RuG2P.
+    EspeakWrapper.set_library(espeakng_loader.get_library_path())
+    from ru_g2p import RuG2P
+
+    t0 = time.time()
+    g2p = RuG2P(espeak_data=RU_DIR / "espeak-data", vocab_path=config_path)
+    vocab = json.loads(config_path.read_text(encoding="utf-8"))["vocab"]
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = NUM_THREADS
+    so.inter_op_num_threads = 1
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    so.log_severity_level = 3
+    sess = ort.InferenceSession(str(model_path), sess_options=so, providers=["CPUExecutionProvider"])
+    style = np.fromfile(str(voice_path), dtype=np.float32).reshape(510, 256)
+    ru = {"g2p": g2p, "vocab": vocab, "session": sess, "style": style, "model": model_path.name}
+    # Прогрев, чтобы первый реальный запрос не включал время загрузки.
+    ipa, _ = g2p("Привет.")
+    ids = [vocab[c] for c in ipa if c in vocab]
+    sess.run(None, {
+        "input_ids": np.array([[0, *ids, 0]], dtype=np.int64),
+        "style": style[min(len(ipa) - 1, 509)][None],
+        "speed": np.array([1.0], dtype=np.float32),
+    })
+    state["ru"] = ru
+    print(f"[kokoro] ru model={model_path.name} voice=dima loaded in {time.time() - t0:.2f}s")
+    return ru
+
+
+def synthesize_ru(text: str, voice: str, speed: float) -> np.ndarray:
+    if voice not in RU_VOICES:
+        raise ValueError(f"Unknown Russian voice '{voice}'")
+    if not text.strip():
+        raise ValueError("Input text is empty")
+    ru = _ensure_ru_loaded()
+    phonemes, _oov = ru["g2p"](text)
+    if not phonemes:
+        raise ValueError("Text produced no phonemes (unsupported characters?)")
+    vocab = ru["vocab"]
+    style_all = ru["style"]
+    parts: list[np.ndarray] = []
+    for chunk in split_phonemes(phonemes, RU_MAX_PHONEMES):
+        ids = [vocab[c] for c in chunk if c in vocab]
+        if not ids:
+            continue
+        style = np.asarray(style_all[min(len(chunk) - 1, len(style_all) - 1)], dtype=np.float32)
+        if style.ndim == 1:
+            style = style.reshape(1, -1)
+        audio = ru["session"].run(None, {
+            "input_ids": np.array([[0, *ids, 0]], dtype=np.int64),
+            "style": style,
+            "speed": np.array([speed], dtype=np.float32),
+        })[0]
+        audio, _ = trim_audio(np.asarray(audio, dtype=np.float32).reshape(-1))
+        if len(audio) > 0:
+            parts.append(audio)
+    if not parts:
+        raise ValueError("Synthesis produced no audio")
+    if len(parts) == 1:
+        return parts[0]
+    out: list[np.ndarray] = []
+    for i, p in enumerate(parts):
+        if i:
+            out.append(SILENCE_BETWEEN_CHUNKS)
+        out.append(p)
+    return np.concatenate(out)
 
 
 def synthesize(text: str, voice: str, speed: float, lang: str) -> np.ndarray:
@@ -258,20 +371,22 @@ async def health():
         "device": "cpu",
         "threads": NUM_THREADS,
         "port": PORT,
+        "ru_voices": _ru_available(),
     }
 
 
 @app.get("/v1/models")
 async def models():
-    return {
-        "object": "list",
-        "data": [{"id": "kokoro", "object": "model", "owned_by": "local"}],
-    }
+    data = [{"id": "kokoro", "object": "model", "owned_by": "local"}]
+    if _ru_available():
+        data.append({"id": "kokoro-ru", "object": "model", "owned_by": "local"})
+    return {"object": "list", "data": data}
 
 
 @app.get("/v1/audio/voices")
 async def voices():
-    return {"voices": sorted(state["voices"].files)}
+    listed = sorted(list(state["voices"].files) + _ru_available())
+    return {"voices": listed}
 
 
 @app.post("/v1/audio/speech")
@@ -287,11 +402,19 @@ async def speech(req: SpeechRequest):
         return _openai_error(400, "Field 'pitch_hz' must be a finite number", "pitch_hz")
 
     voice = req.voice.split("(")[0].strip()
-    if voice not in state["voices"]:
+    is_ru = voice in RU_VOICES
+    if is_ru:
+        if not _ru_available():
+            return _openai_error(
+                500,
+                f"Russian voice '{voice}' is not installed: put model and {RU_VOICES[voice]} into {RU_MODELS_DIR}",
+                "voice",
+            )
+    elif voice not in state["voices"]:
         return _openai_error(
             400,
             f"Voice '{req.voice}' not found. Available: {len(state['voices'].files)} voices, "
-            "e.g. bf_emma, bf_isabella, bf_alice, af_bella, af_heart",
+            "e.g. bf_emma, bf_isabella, bf_alice, af_bella, af_heart; Russian: dima",
             "voice",
         )
 
@@ -303,9 +426,14 @@ async def speech(req: SpeechRequest):
     async with state["lock"]:
         t0 = time.time()
         try:
-            audio = await asyncio.to_thread(synthesize, req.input, voice, speed, lang)
+            if is_ru:
+                audio = await asyncio.to_thread(synthesize_ru, req.input, voice, speed)
+            else:
+                audio = await asyncio.to_thread(synthesize, req.input, voice, speed, lang)
         except ValueError as e:
             return _openai_error(400, str(e), "input")
+        except FileNotFoundError as e:
+            return _openai_error(500, str(e), "voice")
         except Exception as e:  # noqa: BLE001
             return _openai_error(500, f"Synthesis failed: {e}")
         synth_s = time.time() - t0

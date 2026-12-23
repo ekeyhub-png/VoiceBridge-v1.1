@@ -87,6 +87,14 @@ pub struct SharedState {
     pub templates: RwLock<TemplateStore>,
     pub subtitle_text: RwLock<String>,
     pub subtitle_lines: RwLock<VecDeque<String>>,
+    /// id строк субтитров, параллельно `subtitle_lines` (0 — стартовая заглушка).
+    pub subtitle_ids: RwLock<VecDeque<u64>>,
+    /// Счётчик id строк субтитров (монотонный, начинается с 1).
+    pub subtitle_seq: AtomicU64,
+    /// Включена ли озвучка субтитров (кнопка «Озвучка» в окне субтитров).
+    pub subtitle_tts_active: AtomicBool,
+    /// Открыта ли панель настроек тона/скорости озвучки субтитров.
+    pub subtitle_tts_settings_open: AtomicBool,
     pub logs: RwLock<VecDeque<PhraseLog>>,
     pub status_message: RwLock<String>,
     pub input_devices: RwLock<Vec<String>>,
@@ -123,6 +131,10 @@ impl SharedState {
             templates: RwLock::new(store),
             subtitle_text: RwLock::new("VoiceBridge готов к работе.".to_string()),
             subtitle_lines: RwLock::new(VecDeque::from(["VoiceBridge готов к работе.".to_string()])),
+            subtitle_ids: RwLock::new(VecDeque::from([0u64])),
+            subtitle_seq: AtomicU64::new(0),
+            subtitle_tts_active: AtomicBool::new(false),
+            subtitle_tts_settings_open: AtomicBool::new(false),
             logs: RwLock::new(VecDeque::with_capacity(10)),
             status_message: RwLock::new("Готов".to_string()),
             input_devices: RwLock::new(Vec::new()),
@@ -259,13 +271,27 @@ impl SharedState {
                 && lines.front().map(|s| s.as_str()) == Some("VoiceBridge готов к работе.")
             {
                 lines.clear();
+                if let Ok(mut ids) = self.subtitle_ids.write() {
+                    ids.clear();
+                }
             }
+            let mut ids_guard = self.subtitle_ids.write().ok();
             for sentence in sentences {
+                let id = self.subtitle_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 lines.push_back(sentence);
+                if let Some(ids) = ids_guard.as_mut() {
+                    ids.push_back(id);
+                }
             }
             while lines.len() > max_lines {
                 lines.pop_front();
+                if let Some(ids) = ids_guard.as_mut() {
+                    if !ids.is_empty() {
+                        ids.pop_front();
+                    }
+                }
             }
+            drop(ids_guard);
             if let Ok(mut sub) = self.subtitle_text.write() {
                 *sub = lines.iter().cloned().collect::<Vec<_>>().join("\n");
             }
@@ -284,6 +310,9 @@ impl SharedState {
     pub fn clear_subtitles(&self) {
         if let Ok(mut lines) = self.subtitle_lines.write() {
             lines.clear();
+        }
+        if let Ok(mut ids) = self.subtitle_ids.write() {
+            ids.clear();
         }
         if let Ok(mut sub) = self.subtitle_text.write() {
             sub.clear();
@@ -406,6 +435,39 @@ mod tests {
         // В очереди осталась только заготовка.
         assert_eq!(st.queue_count.load(Ordering::SeqCst), 1);
         assert_eq!(st.template_queue_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn push_subtitle_assigns_ids_and_trims_together() {
+        let st = test_state();
+        assert_eq!(
+            st.subtitle_ids.read().unwrap().iter().cloned().collect::<Vec<_>>(),
+            vec![0]
+        );
+
+        st.push_subtitle("Первая фраза.".to_string());
+        assert_eq!(
+            st.subtitle_lines.read().unwrap().iter().cloned().collect::<Vec<_>>(),
+            vec!["Первая фраза.".to_string()]
+        );
+        assert_eq!(
+            st.subtitle_ids.read().unwrap().iter().cloned().collect::<Vec<_>>(),
+            vec![1]
+        );
+
+        // Больше max_lines (5) — старые строки и их id вытесняются синхронно.
+        st.push_subtitle("2. 3. 4. 5. 6. 7.".to_string());
+        let lines: Vec<String> = st.subtitle_lines.read().unwrap().iter().cloned().collect();
+        let ids: Vec<u64> = st.subtitle_ids.read().unwrap().iter().cloned().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(ids.len(), 5);
+        assert_eq!(lines.last().map(String::as_str), Some("7."));
+        assert_eq!(ids.last().copied(), Some(7));
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+
+        st.clear_subtitles();
+        assert!(st.subtitle_lines.read().unwrap().is_empty());
+        assert!(st.subtitle_ids.read().unwrap().is_empty());
     }
 
     #[test]
