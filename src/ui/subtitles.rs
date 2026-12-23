@@ -460,7 +460,8 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     }
 
                     // Кнопка озвучки субтитров: зелёная — читает (с последнего титра),
-                    // красная — выключено/пауза. Повторный клик продолжает с того же места.
+                    // красная — выключено/пауза. После паузы включение снова начинает
+                    // с самого свежего титра (недочитанная очередь сбрасывается).
                     let sub_tts_on = state.subtitle_tts_active.load(Ordering::Relaxed);
                     let sub_tts_btn = egui::Button::new(
                         egui::RichText::new("Озвучка")
@@ -476,7 +477,7 @@ pub fn render_subtitles_viewport(app: &mut VoiceBridgeApp, ctx: &egui::Context) 
                     let sub_tts_resp = ui
                         .add_sized([if narrow { 72.0 } else { 88.0 }, btn_h], sub_tts_btn)
                         .on_hover_text(
-                            "Озвучивать субтитры (Kokoro, голос dima) с последнего титра; повторный клик — пауза",
+                            "Озвучивать субтитры (Kokoro, голос dima) с последнего титра; повторный клик — пауза (после неё снова с самого свежего титра)",
                         );
                     mark_left_button(&sub_tts_resp, &mut left_buttons_span);
                     if sub_tts_resp.clicked() {

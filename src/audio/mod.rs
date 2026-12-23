@@ -213,11 +213,12 @@ pub fn spawn_player(state: Arc<SharedState>, mut rx: mpsc::UnboundedReceiver<Pla
 
 /// Озвучка субтитров (кнопка «Озвучка» в окне субтитров): русские титры читаются
 /// локальным Kokoro (kokoro-ru, голос dima) в устройство вывода по умолчанию
-/// (наушники, не VB-Cable). При включении читает с последнего титра и далее все
-/// новые по порядку; повторный клик — пауза, возобновление продолжает с того же
-/// места. Если на паузе окно очищено — молчит до новых титров.
+/// (наушники, не VB-Cable). При включении — и при первом запуске, и после паузы —
+/// чтение начинается с последнего (самого свежего) титра и далее идёт за новыми
+/// по порядку. Повторный клик — пауза (звук останавливается, недоговорённое и
+/// накопленная очередь сбрасываются); пустое окно после паузы — молчим до новых титров.
 pub fn spawn_subtitle_tts(state: Arc<SharedState>, rt: tokio::runtime::Handle) {
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::VecDeque;
 
     #[derive(Clone)]
     struct Line {
@@ -258,7 +259,6 @@ pub fn spawn_subtitle_tts(state: Arc<SharedState>, rt: tokio::runtime::Handle) {
         }
 
         let mut active_prev = false;
-        let mut started = false;
         let mut cursor: u64 = 0;
         let mut pending: VecDeque<Line> = VecDeque::new();
         let mut current: Option<Line> = None;
@@ -270,76 +270,53 @@ pub fn spawn_subtitle_tts(state: Arc<SharedState>, rt: tokio::runtime::Handle) {
             let active = state.subtitle_tts_active.load(Ordering::SeqCst);
             let entries = snapshot(&state);
             let seq_now = state.subtitle_seq.load(Ordering::SeqCst);
-            let window_empty = entries.is_empty();
 
             // 1. Переход состояний кнопки.
             if active && !active_prev {
-                if !started {
-                    // Свежий старт: с последнего титра (заглушку id=0 пропускаем).
-                    pending.clear();
-                    current = None;
-                    sink = None;
-                    cursor = seq_now;
-                    if let Some(last) = entries.last() {
-                        if last.id > 0 && !last.text.trim().is_empty() {
-                            cursor = cursor.max(last.id);
-                            pending.push_back(last.clone());
-                        }
-                    }
-                    started = true;
-                } else if window_empty {
-                    // Окно очищено на паузе — молчим до новых титров.
-                    pending.clear();
-                    current = None;
-                    sink = None;
-                    cursor = seq_now;
-                } else {
-                    // Продолжаем с места паузы: текущая строка остаётся в sink.
-                    let visible: HashSet<u64> = entries.iter().map(|e| e.id).collect();
-                    if current
-                        .as_ref()
-                        .map(|c| !visible.contains(&c.id))
-                        .unwrap_or(false)
-                    {
-                        current = None;
-                        sink = None;
-                    }
-                    pending.retain(|l| visible.contains(&l.id));
-                    for e in &entries {
-                        if e.id > cursor {
-                            cursor = e.id;
-                            if !e.text.trim().is_empty() {
-                                pending.push_back(e.clone());
-                            }
-                        }
+                // Включение (первый старт или после паузы): сбрасываем всё недоговорённое
+                // и начинаем с последнего (самого свежего) титра; заглушку id=0 пропускаем.
+                if let Some(s) = sink.take() {
+                    s.stop();
+                }
+                pending.clear();
+                current = None;
+                cursor = seq_now;
+                if let Some(last) = entries.last() {
+                    if last.id > 0 && !last.text.trim().is_empty() {
+                        cursor = cursor.max(last.id);
+                        pending.push_back(last.clone());
                     }
                 }
                 active_prev = true;
             } else if !active && active_prev {
-                if let Some(s) = &sink {
-                    s.pause();
+                // Пауза: мгновенно останавливаем звук и забываем недочитанную очередь
+                // (после включения начнём заново с самого свежего титра).
+                if let Some(s) = sink.take() {
+                    s.stop();
                 }
+                pending.clear();
+                current = None;
                 active_prev = false;
             } else {
                 active_prev = active;
             }
 
-            // Окно очистили во время активной озвучки — прекращаем читать старое.
-            if active && started && window_empty && (current.is_some() || !pending.is_empty()) {
-                pending.clear();
-                current = None;
-                sink = None;
-                cursor = seq_now;
-            }
-
             if !active {
-                if let Some(s) = &sink {
-                    s.pause();
-                }
                 continue;
             }
 
-            // 2. Новые строки, пришедшие после старта/возобновления.
+            // 2. Окно очищено «Очистить» — прекращаем читать старое, ждём новые титры.
+            if entries.is_empty() {
+                if let Some(s) = sink.take() {
+                    s.stop();
+                }
+                pending.clear();
+                current = None;
+                cursor = seq_now;
+                continue;
+            }
+
+            // 3. Новые строки, пришедшие после старта/возобновления.
             for e in &entries {
                 if e.id > cursor {
                     cursor = e.id;
@@ -349,7 +326,7 @@ pub fn spawn_subtitle_tts(state: Arc<SharedState>, rt: tokio::runtime::Handle) {
                 }
             }
 
-            // 3. Нет текущей строки — берём следующую, синтезируем и запускаем.
+            // 4. Нет текущей строки — берём следующую, синтезируем и запускаем.
             if current.is_none() && sink.is_none() {
                 let Some(line) = pending.pop_front() else {
                     continue;
@@ -370,16 +347,7 @@ pub fn spawn_subtitle_tts(state: Arc<SharedState>, rt: tokio::runtime::Handle) {
 
                 // Пока шёл синтез, могли поставить на паузу или очистить окно.
                 let still_active = state.subtitle_tts_active.load(Ordering::SeqCst);
-                let cleared = snapshot(&state).is_empty();
-                if cleared {
-                    pending.clear();
-                    cursor = state.subtitle_seq.load(Ordering::SeqCst);
-                    continue;
-                }
-                if !still_active {
-                    if !pending.iter().any(|l| l.id == line.id) {
-                        pending.push_front(line);
-                    }
+                if !still_active || snapshot(&state).is_empty() {
                     continue;
                 }
 
@@ -421,19 +389,8 @@ pub fn spawn_subtitle_tts(state: Arc<SharedState>, rt: tokio::runtime::Handle) {
                 continue;
             }
 
-            // 4. Воспроизведение текущей строки с паузой и остановкой при очистке.
+            // 5. Воспроизведение текущей строки; конец фразы — освобождаем sink.
             if let Some(s) = sink.as_ref() {
-                if snapshot(&state).is_empty() {
-                    s.stop();
-                    sink = None;
-                    current = None;
-                    pending.clear();
-                    cursor = state.subtitle_seq.load(Ordering::SeqCst);
-                    continue;
-                }
-                if s.is_paused() {
-                    s.play();
-                }
                 if s.empty() {
                     sink = None;
                     current = None;
@@ -1729,7 +1686,8 @@ mod subtitle_tts_live_tests {
         st.push_subtitle("Старая фраза два, её тоже не нужно.".to_string());
         st.push_subtitle("Привет! Это последний титр.".to_string());
         st.subtitle_tts_active.store(true, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_secs(4));
+        // Первый запрос после старта сервера грузит русскую модель (~8-10 с) + синтез и звук.
+        std::thread::sleep(std::time::Duration::from_secs(11));
         let status = st.sub_status.read().unwrap().clone();
         assert!(!status.starts_with("Озвучка титров"), "ошибка озвучки: {status}");
 
@@ -1738,18 +1696,20 @@ mod subtitle_tts_live_tests {
         let status = st.sub_status.read().unwrap().clone();
         assert!(!status.starts_with("Озвучка титров"), "ошибка озвучки: {status}");
 
-        // Пауза -> продолжение.
+        // Пауза -> включение: снова начинаем с самого свежего титра (не с места паузы).
         st.subtitle_tts_active.store(false, Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(300));
         st.subtitle_tts_active.store(true, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let status = st.sub_status.read().unwrap().clone();
+        assert!(!status.starts_with("Озвучка титров"), "ошибка озвучки: {status}");
 
-        // Очистка на паузе: после возобновления молчим.
+        // Очистка на паузе: после включения окно пустое — молчим.
         st.clear_subtitles();
         st.subtitle_tts_active.store(false, Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(200));
         st.subtitle_tts_active.store(true, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(800));
         assert!(st.subtitle_lines.read().unwrap().is_empty());
     }
 }
